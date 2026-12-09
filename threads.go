@@ -444,12 +444,6 @@ func openThread(thread item, fork bool) error {
 	return openAgentWindow(launch)
 }
 
-// threadResumeCommand is the command to resume a thread by hand.
-func threadResumeCommand(thread item) string {
-	id := thread.agentSessionID
-	return "cd " + compactHome(thread.cwd) + " && pi --session " + id[:min(len(id), 8)]
-}
-
 // findThread picks the thread whose session ID starts with id.
 func findThread(threads []item, id string) (item, error) {
 	var matches []item

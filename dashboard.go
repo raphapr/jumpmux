@@ -3022,7 +3022,7 @@ func helpSections() []helpSection {
 			{"icons", dashboardIcon(" live   configured   discovered   remote", "L live  C configured  R discovered  + remote")},
 		}},
 		{"History tab", tabThreads, []helpRow{
-			{"type", "Search titles, prompts, last replies, folders"},
+			{"type", "Search text; @name lists one project"},
 			{"Enter", "Resume a past session, or jump to a live one"},
 			{"Ctrl+o", "Fork into a new session"},
 			{"Ctrl+f/a/g", "Filter / project scope / search order"},
@@ -3489,18 +3489,31 @@ func (m dashboardModel) threadScopeLabel() string {
 
 // threadRows applies the scope, the filter, and the search. Every search word
 // must appear in the title, first prompt, last reply, or folder; a thread
-// whose title has them all sorts first, then the newest.
+// whose title has them all sorts first, then the newest. A word that starts
+// with @ names the project instead: @api lists only sessions of project api,
+// or of projects whose name contains it when none is named exactly so.
 func (m dashboardModel) threadRows() []item {
 	// Another tab's search must not change what History counts.
 	query := m.queries[tabThreads]
 	if m.tab == tabThreads {
 		query = m.query
 	}
-	words := strings.Fields(strings.ToLower(query))
-	rows := make([]item, 0, len(m.threads))
-	titled := 0
+	var words, projects []string
+	for _, word := range strings.Fields(strings.ToLower(query)) {
+		if name, ok := strings.CutPrefix(word, "@"); ok && name != "" {
+			projects = append(projects, name)
+		} else {
+			words = append(words, word)
+		}
+	}
+	eligible := make([]item, 0, len(m.threads))
 	for _, thread := range m.threads {
 		if m.threadProject && !pathWithin(thread.cwd, m.cwd) && !pathWithin(thread.cwd, m.cwd+"__worktrees") {
+			continue
+		}
+		// A closed session where the agent never answered, not even with a tool
+		// call, has nothing to resume.
+		if thread.pane == "" && thread.thread.Full && thread.thread.Messages <= 1 {
 			continue
 		}
 		switch m.threadFilter {
@@ -3514,6 +3527,32 @@ func (m dashboardModel) threadRows() []item {
 			}
 		case threadFilterNamed:
 			if thread.thread.Name == "" {
+				continue
+			}
+		}
+		eligible = append(eligible, thread)
+	}
+	if len(words) == 0 && len(projects) == 0 {
+		return eligible
+	}
+	// A project counts as named exactly only among the rows that can show, so a
+	// hidden session never blocks the partial matches.
+	exact := make([]bool, len(projects))
+	if len(projects) > 0 {
+		for _, thread := range eligible {
+			if index := slices.Index(projects, strings.ToLower(agentProject(thread))); index >= 0 {
+				exact[index] = true
+			}
+		}
+	}
+	rows := make([]item, 0, len(eligible))
+	titled := 0
+	for _, thread := range eligible {
+		if len(projects) > 0 {
+			project := strings.ToLower(agentProject(thread))
+			if slices.ContainsFunc(projects, func(name string) bool {
+				return project != name && (exact[slices.Index(projects, name)] || !strings.Contains(project, name))
+			}) {
 				continue
 			}
 		}

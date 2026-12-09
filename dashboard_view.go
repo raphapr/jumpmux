@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -158,7 +159,15 @@ func (m dashboardModel) tabLabels() [tabCount]string {
 	case tabAgents:
 		labels[tabAgents] = fmt.Sprintf("[Agents %d · %s]", len(m.agents), m.scope.displayLabel())
 	case tabThreads:
-		labels[tabThreads] = fmt.Sprintf("[History %d · %s · %s]", len(m.threadRows()), m.threadFilter.label(), m.threadScopeLabel())
+		// The footer names the filter and scope; the label adds only what is not the default.
+		label := fmt.Sprintf("History %d", len(m.threadRows()))
+		if m.threadFilter != threadFilterClosed {
+			label += " · " + m.threadFilter.label()
+		}
+		if m.threadProject {
+			label += " · " + m.threadScopeLabel()
+		}
+		labels[tabThreads] = "[" + label + "]"
 	case tabSessions:
 		labels[tabSessions] = fmt.Sprintf("[Sessions %d/%d · %s]", liveSessions, localSessions, m.sessionFilter.label())
 	default:
@@ -308,19 +317,20 @@ type tableColumns struct {
 
 func (m dashboardModel) columns(width int, rows []item) tableColumns {
 	if m.tab == tabThreads {
-		// State, Title, Project, Updated, Msgs; Msgs and Project go on narrow rows.
-		c := tableColumns{status: 6, elapsed: 11, windows: 6, project: 8}
+		// Title, Project, Updated. State shows only when live sessions can be
+		// listed; among closed ones it would be a column of dashes.
+		c := tableColumns{elapsed: 9, project: 8}
+		if m.threadFilter != threadFilterClosed {
+			c.status = 6
+		}
 		for _, thread := range rows {
-			c.project = max(c.project, ansi.StringWidth(agentProject(thread))+1)
+			c.project = max(c.project, ansi.StringWidth(agentProject(thread))+2)
 		}
-		c.project = min(c.project, 22)
-		if width < 70 {
-			c.windows = 0
-		}
+		c.project = min(c.project, 24)
 		if width < 56 {
 			c.project = 0
 		}
-		c.tail = max(1, width-2-c.status-c.project-c.elapsed-c.windows)
+		c.tail = max(1, width-2-c.status-c.project-c.elapsed)
 		return c
 	}
 	if m.tab == tabSessions {
@@ -475,7 +485,7 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 func (m dashboardModel) tableHeader(width int, c tableColumns) string {
 	cells := []string{}
 	if m.tab == tabThreads {
-		cells = append(cells, cell("State", c.status), cell("Title", c.tail), cell("Project", c.project), cell("Updated", c.elapsed), cell("Msgs", c.windows))
+		cells = append(cells, cell("State", c.status), cell("Title", c.tail), cell("Project", c.project), cell("Updated", c.elapsed))
 		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
 	}
 	if m.tab == tabSessions {
@@ -519,13 +529,12 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 		if title == "" {
 			title, titleStyle = "(no prompt yet)", mutedStyle
 		}
-		messages := "…"
-		if item.thread.Full || item.thread.Messages > 0 {
-			messages = strconv.Itoa(item.thread.Messages)
+		if c.status > 0 {
+			line += renderCell(stateStyle, state, c.status, background)
 		}
-		line += renderCell(stateStyle, state, c.status, background) + renderCell(titleStyle, fitCell(title, c.tail), c.tail, background)
-		line += renderCell(textStyle, fitCell(agentProject(item), c.project), c.project, background)
-		line += renderCell(mutedStyle, relativeAge(item.updated), c.elapsed, background) + renderCell(mutedStyle, messages, c.windows, background)
+		line += renderCell(titleStyle, fitCell(title, c.tail), c.tail, background)
+		line += renderCell(mutedStyle, fitCell(agentProject(item), c.project), c.project, background)
+		line += renderCell(mutedStyle, threadAge(item.updated), c.elapsed, background)
 		return padANSIBackground(line, width, background)
 	}
 	if m.tab == tabSessions {
@@ -791,6 +800,14 @@ func (m dashboardModel) renderPreview(width int) string {
 	title := m.previewTitle(selected, m.previewLabel(selected, m.preview.title))
 	lines := m.preview.lines
 	if selected.kind == "thread" {
+		// The row already shows the title, so the panel names where it ran.
+		title = safeText(agentProject(selected))
+		if branch := agentBranch(m.gitItem(selected)); branch != "-" {
+			title += " · " + branch
+		}
+		if selected.pane != "" {
+			title += " · live"
+		}
 		lines = threadPreviewLines(selected, width-4)
 	}
 	if selected.kind == "session" {
@@ -1333,8 +1350,11 @@ func (m dashboardModel) renderFooter(width int) string {
 			separator := borderStyle.Render(" │ ")
 			base := []string{footerCommand("Esc", "Clear"), footerCommand("^c", "Quit")}
 			optional := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb())}
+			// The query needs its room first; key hints fill what is left.
+			room := 2
 			if m.tab == tabThreads {
-				optional = append(optional, footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel()))
+				room = max(12, ansi.StringWidth(input.Value())+3)
+				optional = []string{footerCommand("↵", m.openVerb()), footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel())}
 			} else if selected, ok := m.selected(); ok && selected.muxSessionID != "" {
 				optional = append(optional, footerCommand("^r", "Remove"))
 			}
@@ -1342,7 +1362,7 @@ func (m dashboardModel) renderFooter(width int) string {
 			for _, candidate := range optional {
 				next := append(append([]string{}, controls...), candidate)
 				suffix := "  " + strings.Join(append(next, base...), separator)
-				if 2+ansi.StringWidth(input.Prompt)+2+ansi.StringWidth(suffix) <= width {
+				if 2+ansi.StringWidth(input.Prompt)+room+ansi.StringWidth(suffix) <= width {
 					controls = next
 				}
 			}
@@ -1362,13 +1382,12 @@ func (m dashboardModel) renderFooter(width int) string {
 	}
 	nextTab := [...]string{"Worktrees", "Sessions", "History", "Agents"}[m.tab]
 	if m.tab == tabThreads {
-		candidates := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb()), footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel())}
+		candidates := []string{footerCommand("↵", m.openVerb()), footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel())}
 		if m.query == "" {
 			candidates = append(candidates, footerCommand("type", "Search"))
 		} else {
 			candidates = append(candidates, footerCommand("^g", map[bool]string{true: "Newest", false: "Best match"}[m.threadSortRecent]), footerCommand("Esc", "Clear"))
 		}
-		candidates = append(candidates, footerCommand("Tab", "Next"), footerCommand("Space", "Actions"))
 		return m.prioritizedFooterWithBase(width, candidates, []string{footerCommand("?", "Help"), footerCommand("^c", "Quit")})
 	}
 	if m.tab == tabSessions {
@@ -1426,53 +1445,74 @@ func (m dashboardModel) prioritizedFooterWithBase(width int, candidates, base []
 	return padANSI("  "+strings.Join(append(parts, base...), separator), width)
 }
 
-// threadPreviewLines summarizes a thread: how it started, where it stopped,
-// and how to reach it.
+// threadPreviewLines says how a session started, where it stopped, and where
+// it ran, in a few lines.
 func threadPreviewLines(thread item, width int) []string {
 	record := thread.thread
-	label := func(name, value string) []string {
-		var lines []string
-		for index, line := range strings.Split(ansi.Wrap(value, max(10, width-8), ""), "\n") {
+	label := func(name, value string, limit int) []string {
+		wrapped := strings.Split(ansi.Wrap(value, max(10, width-8), ""), "\n")
+		if len(wrapped) > limit {
+			wrapped = wrapped[:limit]
+			wrapped[limit-1] = ansi.Truncate(wrapped[limit-1], max(1, width-10), "") + "…"
+		}
+		lines := make([]string, len(wrapped))
+		for index, line := range wrapped {
 			prefix := strings.Repeat(" ", 8)
 			if index == 0 {
 				prefix = fmt.Sprintf("%-8s", name)
 			}
-			lines = append(lines, mutedStyle.Render(prefix)+textStyle.Render(line))
+			lines[index] = mutedStyle.Render(prefix) + textStyle.Render(line)
 		}
 		return lines
 	}
-	lines := label("First", cmp.Or(safeText(record.Prompt), "(no prompt yet)"))
-	reply := safeText(record.Reply)
+	lines := label("First", cmp.Or(safeText(record.Prompt), "(no prompt yet)"), 2)
+	reply := plainMarkdown(safeText(record.Reply))
 	if reply == "" && !record.Full {
 		reply = "(reading…)"
 	}
-	if lines = append(lines, label("Last", cmp.Or(reply, "(no reply yet)"))...); len(lines) > 9 {
-		lines = append(lines[:8], mutedStyle.Render(strings.Repeat(" ", 8)+"…"))
-	}
-	where := safeText(compactHome(thread.cwd))
-	if info, err := os.Stat(thread.cwd); err != nil || !info.IsDir() {
-		where += " (folder no longer exists)"
-	}
+	lines = append(lines, label("Last", cmp.Or(reply, "(no reply yet)"), 3)...)
+	var facts []string
 	if location := paneLocation(thread); location != "" {
-		where = location + " · " + where
+		facts = append(facts, location)
 	}
-	lines = append(lines, label("Where", where)...)
-	ago := func(value time.Time) string {
-		age := relativeAge(value)
-		if strings.Contains(age, "-") || age == "now" {
-			return age
-		}
-		return age + " ago"
-	}
-	when := "started " + ago(record.Started) + " · last active " + ago(thread.updated)
 	if record.Messages > 0 {
-		when += fmt.Sprintf(" · %d messages", record.Messages)
+		facts = append(facts, fmt.Sprintf("%d messages", record.Messages))
 	}
-	lines = append(lines, label("When", when)...)
+	facts = append(facts, threadAge(thread.updated))
 	if record.Parent != "" {
-		lines = append(lines, label("Tree", "fork of another session")...)
+		facts = append(facts, "fork")
 	}
-	return append(lines, label("Resume", threadResumeCommand(thread))...)
+	// The warning comes before the path, which may be cut: it is why Resume fails.
+	if info, err := os.Stat(thread.cwd); err != nil || !info.IsDir() {
+		facts = append(facts, "folder no longer exists")
+	}
+	facts = append(facts, safeText(compactHome(thread.cwd)))
+	return append(lines, mutedStyle.Render(strings.Repeat(" ", 8)+ansi.Truncate(strings.Join(facts, " · "), max(1, width-8), "…")))
+}
+
+var (
+	markdownBold    = regexp.MustCompile(`\*\*(\S(?:[^*]*\S)?)\*\*`)
+	markdownLeading = regexp.MustCompile(`^(?:#{1,6}|[-*]) +`)
+)
+
+// plainMarkdown drops the bold and code marks and a leading list or heading
+// mark, which read as noise in a flattened reply. It leaves what may be
+// content: identifiers such as __init__, expressions, and flags.
+func plainMarkdown(text string) string {
+	text = markdownLeading.ReplaceAllString(strings.TrimSpace(text), "")
+	return strings.ReplaceAll(markdownBold.ReplaceAllString(text, "$1"), "`", "")
+}
+
+// threadAge is relativeAge with a short date for old sessions.
+func threadAge(value time.Time) string {
+	age := relativeAge(value)
+	if !strings.Contains(age, "-") {
+		return age
+	}
+	if value.Year() == time.Now().Year() {
+		return value.Format("Jan 2")
+	}
+	return value.Format("Jan 2006")
 }
 
 // openVerb names what Enter does: a remote Sessions row is cloned first.

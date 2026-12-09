@@ -156,9 +156,11 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 	now := time.Now()
 	threads := []item{
 		testThread("a1", "", "/repo", threadRecord{Prompt: "review the queue code", Reply: "The SQS visibility timeout is 30 seconds.", Modified: now, Full: true, Messages: 12}),
-		testThread("b2", "", "/repo__worktrees/feat", threadRecord{Name: "queue timeout fix", Prompt: "fix it", Modified: now.Add(-time.Hour), Parent: "/sessions/a1.jsonl", Full: true}),
+		testThread("b2", "", "/repo__worktrees/feat", threadRecord{Name: "queue timeout fix", Prompt: "fix it", Reply: "Fixed.", Messages: 4, Modified: now.Add(-time.Hour), Parent: "/sessions/a1.jsonl", Full: true}),
 		testThread("c3", "", "/other", threadRecord{Prompt: "unrelated work", Modified: now.Add(-2 * time.Hour), Full: true}),
 		testThread("d4", "", "/home/tester", threadRecord{Modified: now.Add(-3 * time.Hour)}),
+		// A closed session the agent never answered has nothing to resume.
+		testThread("e5", "", "/repo", threadRecord{Prompt: "hi", Messages: 1, Modified: now, Full: true}),
 	}
 	attachLiveThreads(threads, []item{{kind: "session", agentSessionID: "c3", pane: "%7", status: "question", muxSessionName: "other", muxWindowIndex: "2"}})
 	model := newDashboard("/repo")
@@ -193,6 +195,43 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 	if got := titles(); got != "a1" {
 		t.Fatalf("reply search = %q", got)
 	}
+	// @name lists one project, worktrees included: exactly when a project has
+	// that name, else by part of it.
+	model.threadFilter = threadFilterAll
+	model.threads = append(model.threads, testThread("f6", "", "/repository", threadRecord{Prompt: "other repo", Reply: "ok", Messages: 2, Modified: now.Add(-5 * time.Hour), Full: true}))
+	model.query = "@rep"
+	if got := titles(); got != "a1,b2,f6" {
+		t.Errorf("partial project = %q", got)
+	}
+	model.query = "@repo"
+	if got := titles(); got != "a1,b2" {
+		t.Errorf("exact project = %q", got)
+	}
+	model.threads = model.threads[:len(model.threads)-1]
+	// A project that only has hidden rows does not count as an exact name: under
+	// Closed, the live "other" must not block the closed "other-tools".
+	model.threads = append(model.threads, testThread("g7", "", "/other-tools", threadRecord{Prompt: "tools", Reply: "ok", Messages: 2, Modified: now.Add(-6 * time.Hour), Full: true}))
+	model.threadFilter, model.query = threadFilterClosed, "@other"
+	if got := titles(); got != "g7" {
+		t.Errorf("exact name among hidden rows = %q", got)
+	}
+	model.threadFilter = threadFilterAll
+	if got := titles(); got != "c3" {
+		t.Errorf("exact name among all rows = %q", got)
+	}
+	// A session interrupted after tool calls, before any text, stays listed.
+	model.threads[len(model.threads)-1] = testThread("h8", "", "/other-tools", threadRecord{Prompt: "long task", Messages: 7, Modified: now.Add(-6 * time.Hour), Full: true})
+	model.query = "@other-tools"
+	if got := titles(); got != "h8" {
+		t.Errorf("tool-only session = %q", got)
+	}
+	model.threads = model.threads[:len(model.threads)-1]
+	for query, want := range map[string]string{"@repo": "a1,b2", "@repo sqs": "a1", "@repo unrelated": "", "@rep": "a1,b2", "@oth": "c3", "@~": "d4", "@OTHER": "c3", "@missing": ""} {
+		model.query = query
+		if got := titles(); got != want {
+			t.Errorf("search %q = %q, want %q", query, got, want)
+		}
+	}
 	model.query = ""
 	for filter, want := range map[threadFilter]string{threadFilterLive: "c3", threadFilterClosed: "a1,b2,d4", threadFilterNamed: "b2", threadFilterAll: "a1,b2,c3,d4"} {
 		model.threadFilter = filter
@@ -219,7 +258,7 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 	model.tab, model.query, model.threadsLoaded = tabThreads, "", true
 
 	view := ansi.Strip(model.View())
-	for _, want := range []string{"[History 4 · All · All projects]", "State Title", "Updated", "Msgs", "fork  queue timeout fix", "ask   unrelated work", "-     (no prompt yet)", "~", "↵ Resume", "^o Fork"} {
+	for _, want := range []string{"[History 4 · All]", "State Title", "Updated", "fork  queue timeout fix", "ask   unrelated work", "-     (no prompt yet)", "~", "↵ Resume", "^o Fork", "^f All", "^a All projects"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("threads view missing %q:\n%s", want, view)
 		}
@@ -233,6 +272,19 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 		}
 	}
 	model.width = 110
+	// Among closed sessions the State column and the default filter are not shown.
+	model.threadFilter = threadFilterClosed
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "[History 3]") || strings.Contains(view, "State") || !strings.Contains(view, "  Title") || strings.Contains(view, "Msgs") {
+		t.Fatalf("closed view:\n%s", view)
+	}
+	// A long search keeps its text when the terminal is narrow.
+	model.width, model.filter, model.query = 60, true, "queue timeout fix"
+	model.filterInputs[tabThreads].SetValue(model.query)
+	if footer := ansi.Strip(model.renderFooter(60)); !strings.Contains(footer, "search: queue timeout fix") {
+		t.Fatalf("narrow search footer = %q", footer)
+	}
+	model.width, model.filter, model.query, model.threadFilter = 110, false, "", threadFilterAll
+	model.filterInputs[tabThreads].SetValue("")
 
 	// Typing searches at once; the keys change filter and scope while searching.
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
@@ -251,13 +303,43 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 
 	// The preview says where the work stopped, and Enter's verb follows the row.
 	preview := ansi.Strip(strings.Join(threadPreviewLines(threads[0], 80), "\n"))
-	for _, want := range []string{"First   review the queue code", "Last    The SQS visibility timeout is 30 seconds.", "Where   /repo (folder no longer exists)", "12 messages", "Resume  cd /repo && pi --session a1"} {
+	for _, want := range []string{"First   review the queue code", "Last    The SQS visibility timeout is 30 seconds.", "12 messages · now · folder no longer exists · /repo"} {
 		if !strings.Contains(preview, want) {
 			t.Fatalf("preview missing %q:\n%s", want, preview)
 		}
 	}
-	if live := ansi.Strip(strings.Join(threadPreviewLines(threads[2], 80), "\n")); !strings.Contains(live, "Where   other:2 · /other") {
+	if live := ansi.Strip(strings.Join(threadPreviewLines(threads[2], 80), "\n")); !strings.Contains(live, "other:2 · 2h · folder no longer exists · /other") {
 		t.Fatalf("live preview = %q", live)
+	}
+	// A long path cannot push out the reason Resume will fail, and a fork says so.
+	deep := threads[1]
+	deep.cwd = "/" + strings.Repeat("very-long-folder-name/", 8) + "repo"
+	if facts := ansi.Strip(threadPreviewLines(deep, 60)[len(threadPreviewLines(deep, 60))-1]); !strings.Contains(facts, "fork · folder no longer exists") || ansi.StringWidth(facts) > 60 {
+		t.Fatalf("facts line = %q", facts)
+	}
+	// Marks go; identifiers, expressions, and flags stay as written.
+	for reply, want := range map[string]string{
+		"**Done.** Run `go test` now.":             "Done. Run go test now.",
+		"- **First** point":                        "First point",
+		"## Summary of it":                         "Summary of it",
+		"Edit __init__.py in repo__worktrees/feat": "Edit __init__.py in repo__worktrees/feat",
+		"2 ** 8 is 256 and a - b":                  "2 ** 8 is 256 and a - b",
+		"--force is needed":                        "--force is needed",
+		"#123 merged":                              "#123 merged",
+	} {
+		if got := plainMarkdown(reply); got != want {
+			t.Errorf("plainMarkdown(%q) = %q, want %q", reply, got, want)
+		}
+	}
+	// A long reply is cut to three lines, without its markdown marks.
+	long := threads[0]
+	long.thread.Reply = "**Done.** Run `go test` now. - First point - second point " + strings.Repeat("and more words ", 40)
+	lines := threadPreviewLines(long, 60)
+	if text := ansi.Strip(strings.Join(lines, "\n")); len(lines) != 5 || strings.ContainsAny(text, "*`") || !strings.Contains(text, "Last    Done. Run go test now. - First point - second point") || !strings.Contains(text, "…") {
+		t.Fatalf("long preview (%d lines):\n%s", len(lines), text)
+	}
+	if got := threadAge(time.Date(time.Now().Year()-2, 9, 28, 0, 0, 0, 0, time.Local)); got != fmt.Sprintf("Sep %d", time.Now().Year()-2) {
+		t.Fatalf("old age = %q", got)
 	}
 	model.query, model.filter, model.threadFilter, model.threadProject, model.index = "", false, threadFilterAll, false, 2
 	if verb := model.openVerb(); verb != "Jump" {
