@@ -36,7 +36,6 @@ type sessionsConfig struct {
 	sessions         []configuredSession
 	exclude          []*regexp.Regexp
 	discoveryCommand []string
-	cloneOwners      []string
 	cloneRoot        string
 }
 
@@ -62,7 +61,6 @@ type sessionsSection struct {
 	Exclude          []string       `toml:"exclude"`
 	DiscoveryCommand *[]string      `toml:"discovery_command"`
 	Entries          []sessionEntry `toml:"entries"`
-	CloneOwners      []string       `toml:"clone_owners"`
 	CloneRoot        *string        `toml:"clone_root"`
 }
 
@@ -149,14 +147,6 @@ func loadSessionsConfig() (*sessionsConfig, error) {
 		}
 		cloneRoot = filepath.Clean(cloneRoot)
 	}
-	for _, owner := range file.Sessions.CloneOwners {
-		if !githubOwnerName.MatchString(owner) {
-			return nil, fmt.Errorf("sessions config %s: sessions.clone_owners has an invalid owner %q", path, owner)
-		}
-	}
-	if len(file.Sessions.CloneOwners) > 0 && cloneRoot == "" {
-		return nil, fmt.Errorf("sessions config %s: sessions.clone_owners needs sessions.clone_root", path)
-	}
 
 	seen := make(map[string]bool, len(file.Sessions.Entries))
 	sessions := make([]configuredSession, 0, len(file.Sessions.Entries))
@@ -181,7 +171,7 @@ func loadSessionsConfig() (*sessionsConfig, error) {
 		seen[name] = true
 		sessions = append(sessions, configuredSession{name: name, path: filepath.Clean(location)})
 	}
-	return &sessionsConfig{sessions: sessions, exclude: exclude, discoveryCommand: discoveryCommand, cloneOwners: file.Sessions.CloneOwners, cloneRoot: cloneRoot}, nil
+	return &sessionsConfig{sessions: sessions, exclude: exclude, discoveryCommand: discoveryCommand, cloneRoot: cloneRoot}, nil
 }
 
 func expandSessionPath(path string) string {

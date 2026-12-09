@@ -3079,7 +3079,10 @@ func (m dashboardModel) startClone() (tea.Model, tea.Cmd) {
 	m.action, m.cloneCancel, m.err = actionCloning, cancel, nil
 	return m, func() tea.Msg {
 		defer cancel()
-		err := cloneRepository(ctx, target.title, target.cwd)
+		ref, err := repositoryFromClonePath(target.cwd)
+		if err == nil {
+			err = cloneRepository(ctx, ref, target.cwd)
+		}
 		var session item
 		if err == nil {
 			session, err = clonedSession(target.cwd)

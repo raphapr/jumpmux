@@ -23,34 +23,48 @@ func writeFakeGH(t *testing.T, script string) {
 }
 
 func TestParseRepositoryKeepsNamesInsideTheRoot(t *testing.T) {
-	for value, want := range map[string]string{"loadsmart/api": "loadsmart/api", " a-b/c.d_e ": "a-b/c.d_e", "owner/repo.git": "owner/repo"} {
-		owner, repo, err := parseRepository(value)
-		if err != nil || owner+"/"+repo != want {
-			t.Errorf("parseRepository(%q) = %q/%q, %v; want %q", value, owner, repo, err, want)
+	t.Setenv("GH_HOST", "")
+	for value, want := range map[string]string{
+		"loadsmart/api":                "github.com/loadsmart/api",
+		" a-b/c.d_e ":                  "github.com/a-b/c.d_e",
+		"owner/repo.git":               "github.com/owner/repo",
+		"GitHub.example.com/team/tool": "github.example.com/team/tool",
+	} {
+		ref, err := parseRepository(value)
+		if err != nil || ref.String() != want {
+			t.Errorf("parseRepository(%q) = %q, %v; want %q", value, ref, err, want)
 		}
 	}
-	for _, value := range []string{"", "api", "owner/", "/repo", "owner/..", "owner/.", "../repo", "owner/a/b", "-owner/repo", "https://github.com/a/b", "git@github.com:a/b", "owner/re po", "owner/x\x1b"} {
-		if _, _, err := parseRepository(value); err == nil {
+	for _, value := range []string{"", "api", "owner/", "/repo", "owner/..", "owner/.", "../repo", "a/b/c/d", "-owner/repo", "localhost/a/b", "../owner/repo", "https://github.com/a/b", "git@github.com:a/b", "owner/re po", "owner/x\x1b"} {
+		if _, err := parseRepository(value); err == nil {
 			t.Errorf("parseRepository(%q) accepted", value)
 		}
 	}
-	if got := clonePath("/src", "loadsmart", "api"); got != "/src/github.com/loadsmart/api" {
-		t.Fatalf("clonePath = %q", got)
+	ref, err := repositoryFromURL("https://github.com/Loadsmart/API\n")
+	if err != nil || ref.String() != "github.com/Loadsmart/API" || ref.title() != "Loadsmart/API" || ref.path("/src") != "/src/github.com/Loadsmart/API" {
+		t.Fatalf("repositoryFromURL = %#v, %v", ref, err)
+	}
+	if ref, err = repositoryFromClonePath("/src/ghe.example.com/team/tool"); err != nil || ref.title() != "ghe.example.com/team/tool" {
+		t.Fatalf("repositoryFromClonePath = %#v, %v", ref, err)
+	}
+	// gh's GH_HOST changes the host of a short name.
+	t.Setenv("GH_HOST", "ghe.example.com")
+	if ref, err = parseRepository("team/tool"); err != nil || ref.String() != "ghe.example.com/team/tool" || ref.title() != "team/tool" {
+		t.Fatalf("GH_HOST name = %#v, %v", ref, err)
 	}
 }
 
 func TestCloneConfigIsValidated(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", "/home/tester")
-	writeSessionsConfig(t, "[sessions]\nclone_owners = [\"loadsmart\", \"raphapr\"]\nclone_root = \"~/repos\"\n")
+	writeSessionsConfig(t, "[sessions]\nclone_root = \"~/repos\"\n")
 	config, err := loadSessionsConfig()
-	if err != nil || config.cloneRoot != "/home/tester/repos" || strings.Join(config.cloneOwners, ",") != "loadsmart,raphapr" {
+	if err != nil || config.cloneRoot != "/home/tester/repos" {
 		t.Fatalf("clone config = %#v, %v", config, err)
 	}
 	for data, want := range map[string]string{
-		"[sessions]\nclone_owners = [\"loadsmart\"]\n":                     "needs sessions.clone_root",
-		"[sessions]\nclone_owners = [\"../etc\"]\nclone_root = \"/src\"\n": `invalid owner "../etc"`,
-		"[sessions]\nclone_root = \"repos\"\n":                             "clone_root must be an absolute path",
+		"[sessions]\nclone_root = \"repos\"\n":                                "clone_root must be an absolute path",
+		"[sessions]\nclone_root = \"/src\"\nclone_owners = [\"loadsmart\"]\n": `unsupported "clone_owners"`,
 	} {
 		writeSessionsConfig(t, data)
 		if _, err := loadSessionsConfig(); err == nil || !strings.Contains(err.Error(), want) {
@@ -63,24 +77,32 @@ func TestCloneRepositoryOnlyRemovesWhatItCreated(t *testing.T) {
 	root := t.TempDir()
 	log := filepath.Join(t.TempDir(), "gh.log")
 	t.Setenv("GH_LOG", log)
+	t.Setenv("GH_HOST", "")
+	ref := func(name string) repositoryRef {
+		parsed, err := parseRepository(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
 	// $3 is the repository and $4 the target directory of `gh repo clone`.
 	writeFakeGH(t, `echo "$*" >>"$GH_LOG"
 case "$3" in
-ok/*) git init -q "$4" ;;
-fail/*) touch "$4/partial"; echo "fatal: repository not found" >&2; exit 1 ;;
-slow/*) touch "$4/partial"; sleep 5 ;;
+github.com/ok/*) git init -q "$4" ;;
+github.com/fail/*) touch "$4/partial"; echo "fatal: repository not found" >&2; exit 1 ;;
+github.com/slow/*) touch "$4/partial"; sleep 5 ;;
 esac
 `)
 
-	path := clonePath(root, "ok", "api")
-	if err := cloneRepository(context.Background(), "ok/api", path); err != nil {
+	path := ref("ok/api").path(root)
+	if err := cloneRepository(context.Background(), ref("ok/api"), path); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
 		t.Fatalf("clone missing: %v", err)
 	}
 	// An existing clone is reused without calling gh again.
-	if err := cloneRepository(context.Background(), "ok/api", path); err != nil {
+	if err := cloneRepository(context.Background(), ref("ok/api"), path); err != nil {
 		t.Fatalf("existing clone = %v", err)
 	}
 	if data, _ := os.ReadFile(log); strings.Count(string(data), "repo clone") != 1 {
@@ -88,8 +110,8 @@ esac
 	}
 
 	// A failed clone removes the directory it created, and names gh's error.
-	failed := clonePath(root, "fail", "api")
-	if err := cloneRepository(context.Background(), "fail/api", failed); err == nil || !strings.Contains(err.Error(), "clone fail/api: fatal: repository not found") {
+	failed := ref("fail/api").path(root)
+	if err := cloneRepository(context.Background(), ref("fail/api"), failed); err == nil || !strings.Contains(err.Error(), "clone fail/api: fatal: repository not found") {
 		t.Fatalf("failed clone = %v", err)
 	}
 	if _, err := os.Stat(failed); !os.IsNotExist(err) {
@@ -97,14 +119,14 @@ esac
 	}
 
 	// A directory that is not the clone is refused and left untouched.
-	mine := clonePath(root, "ok", "mine")
+	mine := ref("ok/mine").path(root)
 	if err := os.MkdirAll(mine, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(mine, "notes.txt"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := cloneRepository(context.Background(), "ok/mine", mine); err == nil || !strings.Contains(err.Error(), "exists and is not a clone") {
+	if err := cloneRepository(context.Background(), ref("ok/mine"), mine); err == nil || !strings.Contains(err.Error(), "exists and is not a clone") {
 		t.Fatalf("existing directory = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(mine, "notes.txt")); err != nil {
@@ -112,10 +134,10 @@ esac
 	}
 
 	// Cancelling stops gh and removes the partial clone.
-	slow := clonePath(root, "slow", "api")
+	slow := ref("slow/api").path(root)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if err := cloneRepository(ctx, "slow/api", slow); err == nil || !strings.Contains(err.Error(), "stopped") {
+	if err := cloneRepository(ctx, ref("slow/api"), slow); err == nil || !strings.Contains(err.Error(), "stopped") {
 		t.Fatalf("cancelled clone = %v", err)
 	}
 	if _, err := os.Stat(slow); !os.IsNotExist(err) {
@@ -148,22 +170,34 @@ func TestClonedSessionReusesDiscoveryNames(t *testing.T) {
 func resetRemoteRepositories(t *testing.T) {
 	t.Helper()
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	cache := &remoteRepositories
-	cache.Lock()
-	cache.loaded, cache.owners, cache.refreshing, cache.retryAfter, cache.err = false, nil, false, time.Time{}, nil
-	cache.Unlock()
+	t.Setenv("GH_HOST", "")
+	state := &remoteRepositories
+	state.Lock()
+	state.loaded, state.cache, state.refreshing, state.retryAfter, state.err = false, remoteRepositoryCache{}, false, time.Time{}, nil
+	state.Unlock()
 }
 
-func TestRemoteRepositoriesAreCachedAndRetried(t *testing.T) {
-	resetRemoteRepositories(t)
-	writeFakeGH(t, `case "$3" in
-loadsmart) printf 'loadsmart/api\nloadsmart/web\nnot a name\n' ;;
-*) echo "HTTP 403: SSO required" >&2; exit 1 ;;
+// fakeGHAccount answers the gh calls that list the account, its organizations,
+// and their repositories; ORG_LIST and ORG_FAIL change the answers per test.
+func fakeGHAccount(t *testing.T) {
+	t.Helper()
+	writeFakeGH(t, `case "$1 $2" in
+"api user") echo raphapr ;;
+"org list") printf '%s\n' $ORG_LIST ;;
+"repo list")
+  if [ "$3" = "$ORG_FAIL" ]; then echo "HTTP 403: SSO required" >&2; exit 1; fi
+  printf 'https://github.com/%s/api\nhttps://github.com/%s/web\nnot a url\n' "$3" "$3" ;;
 esac
 `)
-	refreshRemoteRepositories([]string{"loadsmart"})
-	names, err := remoteRepositoryNames([]string{"Loadsmart"})
-	if err != nil || strings.Join(names, ",") != "loadsmart/api,loadsmart/web" {
+}
+
+func TestRemoteRepositoriesFollowTheGHAccount(t *testing.T) {
+	resetRemoteRepositories(t)
+	fakeGHAccount(t)
+	t.Setenv("ORG_LIST", "loadsmart")
+	refreshRemoteRepositories()
+	names, err := remoteRepositoryNames()
+	if err != nil || strings.Join(names, ",") != "github.com/loadsmart/api,github.com/loadsmart/web,github.com/raphapr/api,github.com/raphapr/web" {
 		t.Fatalf("names = %q, %v", names, err)
 	}
 	// A fresh list starts no refresh, and the file is private.
@@ -175,24 +209,33 @@ esac
 		t.Fatalf("cache file = %v, %v", info, err)
 	}
 
-	// A failed owner keeps the other lists, reports gh's error, and waits before retrying.
-	refreshRemoteRepositories([]string{"loadsmart", "private-org"})
-	names, err = remoteRepositoryNames([]string{"loadsmart", "private-org"})
-	if err == nil || !strings.Contains(err.Error(), "list private-org repositories: HTTP 403: SSO required") || len(names) != 2 {
+	// A failed owner keeps its last list, reports gh's error, and waits before retrying.
+	t.Setenv("ORG_FAIL", "loadsmart")
+	refreshRemoteRepositories()
+	names, err = remoteRepositoryNames()
+	if err == nil || !strings.Contains(err.Error(), "list loadsmart repositories: HTTP 403: SSO required") || len(names) != 4 {
 		t.Fatalf("after failure = %q, %v", names, err)
 	}
 	if remoteRepositories.refreshing {
 		t.Fatal("failed listing retried at once")
 	}
 
-	// A new process reads the file, and a missing owner refreshes in the background.
+	// Leaving an organization drops its repositories.
+	t.Setenv("ORG_FAIL", "")
+	t.Setenv("ORG_LIST", "")
+	refreshRemoteRepositories()
+	if names, err = remoteRepositoryNames(); err != nil || strings.Join(names, ",") != "github.com/raphapr/api,github.com/raphapr/web" {
+		t.Fatalf("after leaving = %q, %v", names, err)
+	}
+
+	// A new process reads nothing stale, and the first listing lands in the background.
 	resetRemoteRepositories(t)
-	if names, _ := remoteRepositoryNames([]string{"loadsmart"}); len(names) != 0 {
+	if names, _ := remoteRepositoryNames(); len(names) != 0 {
 		t.Fatalf("names before the first listing = %q", names)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if names, _ := remoteRepositoryNames([]string{"loadsmart"}); len(names) == 2 {
+		if names, _ := remoteRepositoryNames(); len(names) == 2 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -206,28 +249,31 @@ func TestRemoteSessionsSkipClonedExcludedAndKnownPaths(t *testing.T) {
 	resetRemoteRepositories(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	root := t.TempDir()
-	writeSessionsConfig(t, "[sessions]\nexclude = ['^legacy$']\nclone_root = \""+root+"\"\nclone_owners = [\"loadsmart\"]\n")
-	cache := &remoteRepositories
-	cache.Lock()
-	cache.loaded = true
-	cache.owners = map[string]remoteOwnerList{"loadsmart": {Updated: time.Now(), Repositories: []string{"loadsmart/api", "loadsmart/cloned", "loadsmart/legacy", "loadsmart/known", "loadsmart/.github"}}}
-	cache.Unlock()
-	if err := os.MkdirAll(clonePath(root, "loadsmart", "cloned"), 0o755); err != nil {
+	writeSessionsConfig(t, "[sessions]\nexclude = ['^legacy$', '^recruiting/']\nclone_root = \""+root+"\"\n")
+	state := &remoteRepositories
+	state.Lock()
+	state.loaded = true
+	state.cache = remoteRepositoryCache{Updated: time.Now(), Owners: map[string][]string{"loadsmart": {
+		"github.com/loadsmart/api", "github.com/loadsmart/cloned", "github.com/loadsmart/legacy", "github.com/loadsmart/known", "github.com/loadsmart/.github",
+	}, "recruiting": {"github.com/recruiting/challenge"}, "team": {"ghe.example.com/team/tool"}}}
+	state.Unlock()
+	if err := os.MkdirAll(filepath.Join(root, "github.com", "loadsmart", "cloned"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	existing := []item{{kind: "tmux-session", target: "known", cwd: clonePath(root, "loadsmart", "known")}}
+	existing := []item{{kind: "tmux-session", target: "known", cwd: filepath.Join(root, "github.com", "loadsmart", "known")}}
 	rows, err := remoteSessions(existing)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	for _, row := range rows {
-		got = append(got, row.title)
-		if row.sessionSource != "remote" || row.target != row.cwd || row.cwd != clonePath(root, "loadsmart", strings.TrimPrefix(row.title, "loadsmart/")) {
+		got = append(got, row.title+" "+strings.TrimPrefix(row.cwd, root))
+		if row.sessionSource != "remote" || row.target != row.cwd {
 			t.Errorf("remote row = %#v", row)
 		}
 	}
-	if strings.Join(got, ",") != "loadsmart/api,loadsmart/.github" {
+	want := "loadsmart/api /github.com/loadsmart/api,loadsmart/.github /github.com/loadsmart/.github,ghe.example.com/team/tool /ghe.example.com/team/tool"
+	if strings.Join(got, ",") != want {
 		t.Fatalf("remote rows = %q", got)
 	}
 }
