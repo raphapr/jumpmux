@@ -242,7 +242,21 @@ func worktreePath(root, branch string) string {
 // worktreeChanges counts what git worktree remove would refuse to delete.
 // Ignored files are not counted; Git deletes them without --force.
 type worktreeChanges struct {
-	changed, untracked int
+	changed, untracked, ignored int
+	// ignoredSample names the first ignored paths, which removal deletes and a stash does not keep.
+	ignoredSample string
+}
+
+// ignoredNote warns that removal deletes ignored paths; Git does not count them as changes.
+func (c worktreeChanges) ignoredNote() string {
+	if c.ignored == 0 {
+		return ""
+	}
+	kind := "ignored paths"
+	if c.ignored == 1 {
+		kind = "ignored path"
+	}
+	return fmt.Sprintf("Also deletes %d %s, never stashed: %s", c.ignored, kind, c.ignoredSample)
 }
 
 func (c worktreeChanges) dirty() bool {
@@ -282,18 +296,27 @@ func readWorktreeChanges(ctx context.Context, path string) (worktreeChanges, err
 	if !samePath(strings.TrimSpace(top), path) {
 		return worktreeChanges{}, fmt.Errorf("%s is not a Git worktree", compactHome(path))
 	}
-	output, err := gitOutputContext(ctx, path, "status", "--porcelain", "--untracked-files=all")
+	output, err := gitOutputContext(ctx, path, "status", "--porcelain", "--untracked-files=all", "--ignored=matching")
 	if err != nil {
 		return worktreeChanges{}, err
 	}
 	var changes worktreeChanges
+	var sample []string
 	for _, line := range strings.Split(output, "\n") {
 		switch {
 		case strings.HasPrefix(line, "?? "):
 			changes.untracked++
+		case strings.HasPrefix(line, "!! "):
+			if changes.ignored++; len(sample) < 3 {
+				sample = append(sample, safeText(line[3:]))
+			}
 		case len(line) > 3:
 			changes.changed++
 		}
+	}
+	changes.ignoredSample = strings.Join(sample, ", ")
+	if changes.ignored > len(sample) {
+		changes.ignoredSample += ", …"
 	}
 	return changes, nil
 }
@@ -392,6 +415,10 @@ func updateWorktree(path, branch, operation string) error {
 	}
 	if operation != "rebase" && operation != "merge" {
 		return fmt.Errorf("unsupported worktree action %q", operation)
+	}
+	// Listings name a detached HEAD "detached", which Git would read as a branch.
+	if branch == "" || branch == "detached" {
+		return errors.New("this worktree cannot be rebased or merged: it has no branch")
 	}
 	worktrees, _, err := listWorktrees(path)
 	if err != nil {

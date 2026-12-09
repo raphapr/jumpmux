@@ -23,7 +23,7 @@ jumpmux --help
 
 Worktree `remove`, `cleanup`, `rebase`, and `merge`, plus Session `remove`, ask for confirmation. For non-interactive use, append `--yes` as the final argument.
 
-`jumpmux worktree remove <id>` refuses a worktree with changed or untracked files. Add `--stash` to save them in the Git stash first, or `--force` to discard them, as in `jumpmux worktree remove <id> --stash --yes`.
+`jumpmux worktree remove <id>` refuses a worktree with changed or untracked files. Add `--stash` to save them in the Git stash first, or `--force` to discard them, as in `jumpmux worktree remove <id> --stash --yes`. Ignored files, such as `.env` or `node_modules/`, are deleted in every mode and never stashed; the confirmation names them first, and with `--yes` jumpmux prints them after removal.
 
 ## Start an agent from a prompt
 

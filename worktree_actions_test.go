@@ -912,6 +912,34 @@ func TestRemoveWorktreeWithChanges(t *testing.T) {
 		t.Fatalf("stash list = %q, want one entry", list)
 	}
 
+	// Ignored paths do not block removal, but are counted so the prompt can warn
+	// that removal deletes them and a stash does not keep them.
+	ignored := filepath.Join(parent, "ignored")
+	git("-C", repo, "worktree", "add", "-qb", "ignored", ignored)
+	for name, data := range map[string]string{".gitignore": ".env\nnode_modules/\n*.log\n", ".env": "SECRET=1\n", "node_modules/x/index.js": "x\n", "a.log": "", "b.log": ""} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(ignored, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ignored, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("-C", ignored, "add", ".gitignore")
+	git("-C", ignored, "commit", "-qm", "ignore")
+	changes, err := readWorktreeChanges(context.Background(), ignored)
+	if err != nil || changes.dirty() || changes.ignored != 4 {
+		t.Fatalf("ignored changes = %#v, %v", changes, err)
+	}
+	if note := changes.ignoredNote(); note != "Also deletes 4 ignored paths, never stashed: .env, a.log, b.log, …" {
+		t.Fatalf("ignored note = %q", note)
+	}
+	if note := (worktreeChanges{ignored: 1, ignoredSample: ".env"}).ignoredNote(); note != "Also deletes 1 ignored path, never stashed: .env" {
+		t.Fatalf("single ignored note = %q", note)
+	}
+	if err := removeWorktree(repo, ignored, removeClean); err != nil || exists(ignored) {
+		t.Fatalf("removal with only ignored files = %v, exists=%v", err, exists(ignored))
+	}
+
 	for changes, want := range map[worktreeChanges]string{
 		{changed: 2}:               "2 changed files",
 		{untracked: 3}:             "3 untracked files",
@@ -989,6 +1017,14 @@ func TestDirtyRemovalConfirmation(t *testing.T) {
 		}
 		if msg, ok := command().(worktreeActionMsg); !ok || msg.notice != want || msg.err == nil {
 			t.Fatalf("%q dispatched %#v, want notice %q", key, msg, want)
+		}
+	}
+
+	// Ignored paths are named in the prompt for both clean and dirty worktrees.
+	for _, changes := range []worktreeChanges{{ignored: 2, ignoredSample: ".env, dist/"}, {changed: 1, ignored: 2, ignoredSample: ".env, dist/"}} {
+		model.removeChanges = &changes
+		if preview := promptText(model, false); !strings.Contains(preview, "Also deletes 2 ignored paths, never stashed: .env, dist/") {
+			t.Fatalf("ignored preview for %#v = %q", changes, preview)
 		}
 	}
 
@@ -1262,5 +1298,30 @@ func TestValidBranchName(t *testing.T) {
 		if name != "" && exec.Command("git", "check-ref-format", "--branch", name).Run() == nil {
 			t.Errorf("git accepts %q, so the panel would wrongly flag it", name)
 		}
+	}
+}
+
+func TestDetachedWorktreeIsNeverRebasedOrMerged(t *testing.T) {
+	parent := t.TempDir()
+	repo, worktree := filepath.Join(parent, "repo"), filepath.Join(parent, "loose")
+	// A real branch named "detached" is what a listing's placeholder would hit.
+	for _, args := range [][]string{{"init", "-q", "-b", "main", repo}, {"-C", repo, "config", "user.name", "Test"}, {"-C", repo, "config", "user.email", "test@example.com"}, {"-C", repo, "commit", "--allow-empty", "-qm", "base"}, {"-C", repo, "branch", "detached"}, {"-C", repo, "worktree", "add", "-q", "--detach", worktree}, {"-C", repo, "commit", "--allow-empty", "-qm", "unrelated", "--quiet"}, {"-C", repo, "branch", "-f", "detached", "HEAD"}, {"-C", repo, "reset", "-q", "--hard", "HEAD~1"}} {
+		if output, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+	}
+	before, err := exec.Command("git", "-C", repo, "rev-parse", "main").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range []string{"detached", ""} {
+		for _, operation := range []string{"rebase", "merge"} {
+			if err := updateWorktree(worktree, branch, operation); err == nil || !strings.Contains(err.Error(), "has no branch") {
+				t.Fatalf("%s of branch %q = %v", operation, branch, err)
+			}
+		}
+	}
+	if after, err := exec.Command("git", "-C", repo, "rev-parse", "main").Output(); err != nil || string(after) != string(before) {
+		t.Fatalf("main moved: %s -> %s, %v", before, after, err)
 	}
 }

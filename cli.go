@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -436,10 +437,21 @@ func runDestructiveWorktreeCommand(cwd string, args []string) error {
 		}
 		return fmt.Errorf("usage: jumpmux worktree %s <id> [--yes]", args[0])
 	}
-	if _, err := requiredWorktree(cwd, clean[0]); err != nil {
+	checked, err := requiredWorktree(cwd, clean[0])
+	if err != nil {
 		return err
 	}
+	ignoredNote := ""
+	if args[0] == "remove" && mode != removeDiscard {
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeActionTimeout)
+		changes, _ := readWorktreeChanges(ctx, checked.cwd)
+		cancel()
+		ignoredNote = changes.ignoredNote()
+	}
 	if !yes {
+		if ignoredNote != "" {
+			fmt.Fprintln(os.Stderr, ignoredNote)
+		}
 		label := "worktree " + args[0]
 		switch mode {
 		case removeStash:
@@ -461,6 +473,9 @@ func runDestructiveWorktreeCommand(cwd string, args []string) error {
 		err := removeWorktree(cwd, selected.cwd, mode)
 		if dirty := (dirtyWorktreeError{}); errors.As(err, &dirty) {
 			return fmt.Errorf("%w; rerun with --stash to keep them in the Git stash, or --force to discard them", err)
+		}
+		if err == nil && yes && ignoredNote != "" {
+			fmt.Fprintln(os.Stderr, "jumpmux: removed; "+strings.Replace(ignoredNote, "Also deletes", "deleted", 1))
 		}
 		return err
 	case "cleanup":

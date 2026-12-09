@@ -953,6 +953,10 @@ func (m dashboardModel) removeWorktreeLines(compact bool) []string {
 	default:
 		body = []string{promptStatus(successStyle, "󰄬", "OK", "No uncommitted changes"), branchStays}
 	}
+	if m.removeChanges != nil && m.removeChangesErr == nil && len(m.removePanes) == 0 && m.removeChanges.ignored > 0 {
+		note := m.removeChanges.ignoredNote()
+		body = slices.Insert(body, 1, promptDetail(note))
+	}
 	return worktreePrompt(m.displayWorktree(m.actionTarget), m.actionTarget.cwd, body, compact)
 }
 
