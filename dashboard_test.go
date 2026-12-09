@@ -253,7 +253,7 @@ func TestDashboardLayout(t *testing.T) {
 
 	view := model.View()
 	plain := ansi.Strip(view)
-	for _, expected := range []string{"[Agents 2 · All] │ Worktrees 1", "# Project", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), "Status", dashboardIcon(doneIcon, "D") + " " + dashboardIcon(unseenAgentIcon, "U"), "Time", "Title", "┌─ ▶ Preview: repo ", "↵ Open", "? Help"} {
+	for _, expected := range []string{"[Agents 2 · All] │ Worktrees 1", "# Project", "Status", "Time  ", "Title", "Branch", "Where", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), "Status", dashboardIcon(doneIcon, "D") + " " + dashboardIcon(unseenAgentIcon, "U"), "Time", "┌─ ▶ Preview: repo ", "↵ Open", "? Help"} {
 		if !strings.Contains(plain, expected) {
 			t.Fatalf("dashboard missing %q:\n%s", expected, plain)
 		}
@@ -1496,29 +1496,15 @@ func TestAgentsSharingAWorktreeAreDistinguishable(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width = 120
 	model.agents = []item{first, second, unique}
-	for index, want := range []string{"π - repo · 2.0 (editor)", "π - repo · 2.1 (editor)", "named"} {
-		if got := agentTitleText(model, model.agents[index], 80); got != want {
-			t.Fatalf("agentTitle(%s) = %q, want %q", model.agents[index].target, got, want)
+	// Agents sharing a window add the pane index; an agent alone in its window does not.
+	for index, want := range []string{"dev:2.0", "dev:2.1", "dev:3"} {
+		if got := model.agentWhere(model.agents[index]); got != want {
+			t.Fatalf("agentWhere(%s) = %q, want %q", model.agents[index].target, got, want)
 		}
 	}
 	columns := model.columns(model.width, model.rows())
-	if row := ansi.Strip(model.tableRow(second, 1, model.width, columns)); !strings.Contains(row, "2.1 (editor)") {
+	if row := ansi.Strip(model.tableRow(second, 1, model.width, columns)); !strings.Contains(row, "dev:2.1") {
 		t.Fatalf("agent row has no pane locator: %q", row)
-	}
-
-	// Titles that differ only in whitespace render identically, so they still collide.
-	spaced := first
-	spaced.title = "π -  repo"
-	model.agents = []item{spaced, second}
-	if got := agentTitleText(model, spaced, 80); !strings.HasSuffix(got, "· 2.0 (editor)") {
-		t.Fatalf("whitespace-only title difference hid the locator: %q", got)
-	}
-	// The same title in a different worktree is already distinguishable.
-	elsewhere := second
-	elsewhere.cwd = "/other"
-	model.agents = []item{first, elsewhere}
-	if got := agentTitleText(model, first, 80); got != first.title {
-		t.Fatalf("distinct worktrees got a locator: %q", got)
 	}
 
 	// Narrow terminals with long titles keep the locator and shorten the title.
@@ -1608,52 +1594,38 @@ func TestAgentsOutsideTheLaunchSessionShowWhereTheyRun(t *testing.T) {
 	model := newDashboard("/repo")
 	model.launchSessionID = "$1"
 	model.agents = []item{home, away, infra}
+	// Every agent shows where it runs, the launch session included.
 	for _, tc := range []struct {
 		agent item
-		width int
 		want  string
 	}{
-		{home, 80, "π - repo"},
-		{away, 80, "π - labs @labs:4"},
-		// Narrow cells shorten the title first, but never below a readable share.
-		{away, 16, "π - la… @labs:4"},
-		{away, 14, "π - l… @la…:4"},
-		// Long session names are shortened visibly and keep the window.
-		{infra, 30, "π - infra @infrastructure-…:1"},
-		// Too narrow for both: the tag is dropped instead of cut.
-		{away, 8, "π - labs"},
+		{home, "renamed:2"},
+		{away, "labs:4"},
+		{infra, "infrastructure-live:1"},
+		{item{target: "%9"}, "-"},
+		{item{target: "%9", muxSessionName: "dev"}, "dev"},
 	} {
-		if got := agentTitleText(model, tc.agent, tc.width); got != tc.want {
-			t.Fatalf("agentTitle(%s, %d) = %q, want %q", tc.agent.target, tc.width, got, tc.want)
+		if got := model.agentWhere(tc.agent); got != tc.want {
+			t.Fatalf("agentWhere(%s) = %q, want %q", tc.agent.target, got, tc.want)
 		}
-		if cell := ansi.Strip(model.agentTitleCell(tc.agent, textStyle, tc.width, nil)); ansi.StringWidth(cell) != tc.width {
-			t.Fatalf("title cell width at %d = %d: %q", tc.width, ansi.StringWidth(cell), cell)
+	}
+	// Long session names are shortened visibly and keep the window.
+	for width, want := range map[int]string{30: "infrastructure-live:1", 12: "infrastru…:1", 2: "…:1"} {
+		if got := fitWhere("infrastructure-live:1", width); got != want {
+			t.Fatalf("fitWhere(%d) = %q, want %q", width, got, want)
 		}
 	}
 
-	// The tag is painted apart from the title, and keeps the selection background.
-	previousProfile := lipgloss.ColorProfile()
-	defer lipgloss.SetColorProfile(previousProfile)
-	lipgloss.SetColorProfile(0) // termenv.TrueColor, so styles emit escape codes
-	tag := paint(infoStyle, " @labs:4")
-	if cell := model.agentTitleCell(away, textStyle, 40, nil); tag == " @labs:4" || !strings.Contains(cell, paint(textStyle, "π - labs")+tag) {
-		t.Fatalf("session tag cell = %q", cell)
-	}
-	selectedTag := paint(withBackground(infoStyle, &selectedColor), " @labs:4")
-	if cell := model.agentTitleCell(away, textStyle, 40, &selectedColor); !strings.Contains(cell, selectedTag) || ansi.StringWidth(cell) != 40 {
-		t.Fatalf("selected session tag cell = %q", cell)
-	}
-
-	// A title collision folds the pane locator into the session tag.
+	// Two agents in one window of another session are told apart by pane.
 	model.agents = []item{home, away, twin}
-	if got := agentTitleText(model, twin, 80); got != "π - labs @labs:4.2 (helm)" {
+	if got := model.agentWhere(twin); got != "labs:4.2" {
 		t.Fatalf("colliding agent in another session = %q", got)
 	}
 	// Untrusted session names cannot inject terminal sequences.
 	unsafe := away
 	unsafe.muxSessionName = "x\x1b]52;c;evil\a"
-	if got := agentTitleText(model, unsafe, 80); strings.Contains(got, "\x1b") {
-		t.Fatalf("session tag passed a control sequence: %q", got)
+	if got := model.agentWhere(unsafe); strings.Contains(got, "\x1b") {
+		t.Fatalf("where passed a control sequence: %q", got)
 	}
 
 	// The filter matches the tag as shown.
@@ -1678,15 +1650,73 @@ func TestAgentsOutsideTheLaunchSessionShowWhereTheyRun(t *testing.T) {
 			}
 		}
 	}
-
-	// Outside tmux there is no home session, so nothing is tagged.
-	model.launchSessionID = ""
-	if got := agentTitleText(model, away, 80); got != away.title {
-		t.Fatalf("agent tagged without a launch session: %q", got)
-	}
 }
 
-func agentTitleText(model dashboardModel, agent item, width int) string {
-	title, suffix, _ := model.agentTitle(agent, width)
-	return title + suffix
+func TestAgentRowsLeadWithTheTitleAndKeepWhere(t *testing.T) {
+	home := "/home/tester"
+	t.Setenv("HOME", home)
+	inHome := item{kind: "session", target: "%1", cwd: home, title: "optimize the skill", muxSessionID: "$1", muxSessionName: "scratch", muxWindowIndex: "2"}
+	inRepo := item{kind: "session", target: "%2", cwd: "/src/labs__worktrees/feat-x", title: "a long first prompt that needs more room than a narrow table has", muxSessionID: "$2", muxSessionName: "infrastructure-live", muxWindowIndex: "1"}
+	model := newDashboard("/repo")
+	model.agents = []item{inHome, inRepo}
+	model.agentGit[inRepo.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN"}
+	model.agentGit[home] = item{gitLoaded: true}
+
+	if got := agentProject(inHome) + " " + agentProject(inRepo); got != "~ labs" {
+		t.Fatalf("projects = %q", got)
+	}
+	// The branch is the real one, never the directory name.
+	if got := agentBranch(model.gitItem(inHome)) + " " + agentBranch(model.gitItem(inRepo)); got != "- feat/x" {
+		t.Fatalf("branches = %q", got)
+	}
+
+	for _, tc := range []struct {
+		width           int
+		present, absent []string
+	}{
+		{140, []string{"# Project", "Status", "Title", "Branch", "Where", "Git", "PR", "Time"}, nil},
+		// Columns go least identifying first: Git, PR, Branch, Time, Project.
+		{80, []string{"Title", "Project", "Branch", "Where", "PR", "Time"}, []string{"Git"}},
+		{66, []string{"Title", "Project", "Where", "Time"}, []string{"Git", "PR", "Branch"}},
+		{56, []string{"Title", "Project", "Where"}, []string{"Git", "PR", "Branch", "Time"}},
+		{40, []string{"Title", "Where"}, []string{"Git", "PR", "Branch", "Time", "Project"}},
+	} {
+		columns := model.columns(tc.width, model.rows())
+		header := ansi.Strip(model.tableHeader(tc.width, columns))
+		for _, want := range tc.present {
+			if !strings.Contains(header, want) {
+				t.Errorf("header at %d missing %q: %q", tc.width, want, header)
+			}
+		}
+		for _, unwanted := range tc.absent {
+			if strings.Contains(header, unwanted) {
+				t.Errorf("header at %d kept %q: %q", tc.width, unwanted, header)
+			}
+		}
+		if columns.where == 0 || columns.tail < tc.width/3 {
+			t.Errorf("columns at %d = %#v", tc.width, columns)
+		}
+		for index, agent := range model.agents {
+			row := ansi.Strip(model.tableRow(agent, index, tc.width, columns))
+			if got := ansi.StringWidth(row); got != tc.width {
+				t.Errorf("row width at %d = %d: %q", tc.width, got, row)
+			}
+			// The window index survives every width.
+			if want := ":" + agent.muxWindowIndex; !strings.Contains(row, want) {
+				t.Errorf("row at %d lost the window %q: %q", tc.width, want, row)
+			}
+		}
+	}
+
+	row := ansi.Strip(model.tableRow(inRepo, 1, 140, model.columns(140, model.rows())))
+	if title, project := strings.Index(row, "a long first prompt"), strings.Index(row, "labs"); title < 0 || project < 0 || project > title || !strings.HasSuffix(strings.TrimRight(row, " "), "room than a narrow table has") || !strings.Contains(row, "feat/x") || !strings.Contains(row, "#7") {
+		t.Fatalf("wide agent row = %q", row)
+	}
+	if got := fitCell("change-management-app", 12); got != "change-man…" {
+		t.Fatalf("cut project = %q", got)
+	}
+	// A cut title says so.
+	if row := ansi.Strip(model.tableRow(inRepo, 1, 60, model.columns(60, model.rows()))); !strings.Contains(row, "…") {
+		t.Fatalf("narrow agent row hides the cut: %q", row)
+	}
 }

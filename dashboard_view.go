@@ -241,8 +241,8 @@ func (m dashboardModel) renderTable(width int) string {
 }
 
 type tableColumns struct {
-	project, worktree, git, pr, status, elapsed, tail int
-	name, path, agents, windows, last                 int
+	project, worktree, where, git, pr, status, elapsed, tail int
+	name, path, agents, windows, last                        int
 }
 
 func (m dashboardModel) columns(width int, rows []item) tableColumns {
@@ -257,13 +257,13 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 		}
 		return tableColumns{name: name, path: max(1, width-2-name-agents-windows-last), agents: agents, windows: windows, last: last}
 	}
+	if m.tab == tabAgents {
+		return m.agentColumns(width, rows)
+	}
 	project, worktree, git, pr := 8, 9, 5, 4
 	for _, item := range rows {
 		gitItem := m.gitItem(item)
 		gitText, prStatus := gitStatusText(gitItem, m.now), prText(gitItem, m.now)
-		if m.tab == tabAgents {
-			gitText, prStatus = compactGitStatusText(gitItem, m.now), compactPRText(gitItem, m.now)
-		}
 		project = max(project, ansi.StringWidth(projectName(item.cwd))+2)
 		worktree = max(worktree, ansi.StringWidth(m.displayWorktree(item))+1)
 		git = max(git, ansi.StringWidth(gitText)+1)
@@ -274,21 +274,12 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 	git = min(git, 30)
 	pr = min(pr, 20) + 1
 	minimumFullWidth := 4 + 22 + pr + 4 + 5 + 8
-	if m.tab == tabAgents {
-		minimumFullWidth = 4 + 22 + pr + 7 + 10 + 8
-	}
 	if width < max(60, minimumFullWidth) {
 		worktree = min(worktree, 12)
 		git = min(git, 12)
-		if m.tab == tabAgents {
-			return tableColumns{worktree: worktree, git: git, status: 7, tail: max(1, width-4-worktree-git-7)}
-		}
 		return tableColumns{worktree: worktree, git: git, status: 4, tail: max(1, width-4-worktree-git-4)}
 	}
 	reserve := 4 + pr + 4 + 5 + 8
-	if m.tab == tabAgents {
-		reserve = 4 + pr + 7 + 10 + 8
-	}
 	budget := max(22, width-reserve)
 	for project+worktree+git > budget {
 		switch {
@@ -300,13 +291,55 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 			git--
 		}
 	}
-	fixed := 4 + project + worktree + git + pr
-	if m.tab == tabAgents {
-		fixed += 7 + 10
-		return tableColumns{project: project, worktree: worktree, git: git, pr: pr, status: 7, elapsed: 10, tail: max(1, width-fixed)}
-	}
-	fixed += 4 + 5
+	fixed := 4 + project + worktree + git + pr + 4 + 5
 	return tableColumns{project: project, worktree: worktree, git: git, pr: pr, status: 4, elapsed: 5, tail: max(1, width-fixed)}
+}
+
+// agentColumns keeps the title at a third of the row: name columns shrink
+// first, then whole columns go, least identifying first. Where always stays.
+func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
+	minTitle := max(20, width/3)
+	c := tableColumns{project: 8, worktree: 7, where: 6, git: 5, pr: 4, status: 7, elapsed: 10}
+	for _, item := range rows {
+		gitItem := m.gitItem(item)
+		c.project = max(c.project, ansi.StringWidth(agentProject(item))+1)
+		c.worktree = max(c.worktree, ansi.StringWidth(agentBranch(gitItem))+1)
+		c.where = max(c.where, ansi.StringWidth(m.agentWhere(item))+1)
+		c.git = max(c.git, ansi.StringWidth(compactGitStatusText(gitItem, m.now))+1)
+		c.pr = max(c.pr, ansi.StringWidth(compactPRText(gitItem, m.now)))
+	}
+	c.project, c.worktree, c.where = min(c.project, 16), min(c.worktree, 20), min(c.where, 16)
+	c.git, c.pr = min(c.git, 30), min(c.pr, 20)+1
+	natural := c
+	for _, dropped := range []*int{nil, &natural.git, &natural.pr, &natural.worktree, &natural.elapsed, &natural.project} {
+		if dropped != nil {
+			*dropped = 0
+		}
+		c = natural
+		title := func() int {
+			return width - 4 - c.status - c.project - c.worktree - c.where - c.git - c.pr - c.elapsed
+		}
+	shrink:
+		for title() < minTitle {
+			switch {
+			case c.git > 14:
+				c.git--
+			case c.worktree > 10 && c.worktree >= c.project:
+				c.worktree--
+			case c.project > 10:
+				c.project--
+			case c.where > 10:
+				c.where--
+			default:
+				break shrink
+			}
+		}
+		c.tail = max(1, title())
+		if c.tail >= minTitle {
+			break
+		}
+	}
+	return c
 }
 
 func (m dashboardModel) tableHeader(width int, c tableColumns) string {
@@ -319,11 +352,10 @@ func (m dashboardModel) tableHeader(width int, c tableColumns) string {
 		cells = append(cells, cell("Win", c.windows), cell("Last", c.last))
 		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
 	}
-	cells = append(cells, cell("#", 2), cell("Project", c.project), cell("Worktree", c.worktree), cell("Git", c.git), cell("PR", c.pr))
 	if m.tab == tabAgents {
-		cells = append(cells, cell("Status", c.status), cell("Time", c.elapsed), cell("Title", c.tail))
+		cells = append(cells, cell("#", 2), cell("Project", c.project), cell("Branch", c.worktree), cell("Git", c.git), cell("PR", c.pr), cell("Where", c.where), cell("Status", c.status), cell("Time", c.elapsed), cell("Title", c.tail))
 	} else {
-		cells = append(cells, cell("Mux", c.status), cell("Age", c.elapsed), cell("Agent", c.tail))
+		cells = append(cells, cell("#", 2), cell("Project", c.project), cell("Worktree", c.worktree), cell("Git", c.git), cell("PR", c.pr), cell("Mux", c.status), cell("Age", c.elapsed), cell("Agent", c.tail))
 	}
 	return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
 }
@@ -365,11 +397,24 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 	if number := m.jumpNumber(item, index); number > 0 {
 		jumpKey = strconv.Itoa(number)
 	}
-	line += renderCell(keycapStyle, jumpKey, 2, background) + renderCell(worktreeStyle, projectName(item.cwd), c.project, background) + renderCell(worktreeStyle, m.displayWorktree(item), c.worktree, background)
+	line += renderCell(keycapStyle, jumpKey, 2, background)
 	if m.tab == tabAgents {
-		line += compactGitStatusCell(gitItem, c.git, m.now, background) + compactPRCell(gitItem, c.pr, m.now, background)
-		line += statusCell(item, c.status, m.now, background) + elapsedCell(item.updated, c.elapsed, m.now, background) + m.agentTitleCell(item, worktreeStyle, c.tail, background)
+		line += renderCell(textStyle, fitCell(agentProject(item), c.project), c.project, background)
+		line += dashCell(textStyle, fitCell(agentBranch(gitItem), c.worktree), c.worktree, background)
+		if c.git > 0 {
+			line += compactGitStatusCell(gitItem, c.git, m.now, background)
+		}
+		if c.pr > 0 {
+			line += compactPRCell(gitItem, c.pr, m.now, background)
+		}
+		line += dashCell(infoStyle, fitWhere(m.agentWhere(item), c.where-1), c.where, background)
+		line += statusCell(item, c.status, m.now, background)
+		if c.elapsed > 0 {
+			line += elapsedCell(item.updated, c.elapsed, m.now, background)
+		}
+		line += renderCell(worktreeStyle, fitCell(item.title, c.tail), c.tail, background)
 	} else {
+		line += renderCell(worktreeStyle, projectName(item.cwd), c.project, background) + renderCell(worktreeStyle, m.displayWorktree(item), c.worktree, background)
 		line += gitStatusCell(gitItem, c.git, m.now, background) + prCell(gitItem, c.pr, m.now, background)
 		age := "-"
 		if !item.updated.IsZero() {
@@ -391,81 +436,57 @@ func (m dashboardModel) sessionAgents(session item) []item {
 	return agents
 }
 
-// agentTitle returns the agent's title and a tmux location suffix for when the
-// title alone is not enough: " @session:window" for an agent outside the
-// dashboard's session, so a jump is visibly a session switch, and the pane
-// locator when another agent would otherwise render an identical row. The title
-// is shortened first so the suffix survives truncation in a cell of the given
-// width. tag reports whether the suffix is a session tag; a tag that cannot fit
-// beside a readable title is dropped rather than cut.
-func (m dashboardModel) agentTitle(agent item, width int) (title, suffix string, tag bool) {
-	title = safeText(agent.title)
-	// cell() reserves one trailing column as the gap.
-	available := max(0, width-1)
-	locator := ""
-	if m.duplicateAgentRow(agent) {
-		locator = paneLocator(agent)
+// agentProject shows the home directory as "~", not as a project named after the user.
+func agentProject(agent item) string {
+	if compactHome(agent.cwd) == "~" {
+		return "~"
 	}
-	session, window := safeText(agent.muxSessionName), safeText(agent.muxWindowIndex)
-	if m.launchSessionID != "" && agent.muxSessionID != "" && agent.muxSessionID != m.launchSessionID && session != "" {
-		room := available - min(ansi.StringWidth(title), max(4, available/2))
-		suffix = sessionTag(session, cmp.Or(locator, window), room)
-		if suffix == "" && locator != "" {
-			suffix = sessionTag(session, window, room)
-		}
-		tag = suffix != ""
-	} else if locator != "" {
-		suffix = ansi.Truncate(" · "+locator, available, "")
-	}
-	if suffix != "" {
-		title = ansi.Truncate(title, max(0, available-ansi.StringWidth(suffix)), "…")
-	}
-	return title, suffix, tag
+	return projectName(agent.cwd)
 }
 
-// sessionTag formats " @session:where" within room columns, shortening the
-// session name with … so the window stays visible. It returns "" when even a
-// shortened name does not fit.
-func sessionTag(session, where string, room int) string {
-	tail := ""
-	if where != "" {
-		tail = ":" + where
-	}
-	sessionRoom := room - ansi.StringWidth(" @"+tail)
-	if sessionRoom < min(ansi.StringWidth(session), 2) {
-		return ""
-	}
-	return " @" + ansi.Truncate(session, sessionRoom, "…") + tail
+// agentBranch is the real Git branch, or "-" outside Git; never the directory name.
+func agentBranch(gitItem item) string {
+	return cmp.Or(safeText(gitItem.branch), "-")
 }
 
-// agentTitleCell paints a session tag apart from the title so it reads as a
-// location; the text itself still marks it for plain and NO_COLOR terminals.
-func (m dashboardModel) agentTitleCell(agent item, style lipgloss.Style, width int, background *lipgloss.AdaptiveColor) string {
-	title, suffix, tag := m.agentTitle(agent, width)
-	if !tag {
-		return renderCell(style, title+suffix, width, background)
+// agentWhere is the tmux session:window, plus the pane index when agents share a window.
+func (m dashboardModel) agentWhere(agent item) string {
+	session, where := safeText(agent.muxSessionName), safeText(agent.muxWindowIndex)
+	if session == "" {
+		return "-"
 	}
-	return padANSIBackground(paint(withBackground(style, background), title)+paint(withBackground(infoStyle, background), suffix), width, background)
+	if where == "" {
+		return session
+	}
+	if agent.paneIndex != "" && slices.ContainsFunc(m.agents, func(other item) bool {
+		return other.target != agent.target && other.muxSessionName == agent.muxSessionName && other.muxWindowIndex == agent.muxWindowIndex
+	}) {
+		where += "." + safeText(agent.paneIndex)
+	}
+	return session + ":" + where
 }
 
-// duplicateAgentRow reports whether another agent would render an identical
-// row: same project, worktree, and title.
-func (m dashboardModel) duplicateAgentRow(agent item) bool {
-	title, project, worktree := safeText(agent.title), projectName(agent.cwd), ""
-	for _, other := range m.agents {
-		// Compare titles first; the worktree lookup scans every worktree, and this
-		// runs for each agent row on every frame.
-		if other.target == agent.target || safeText(other.title) != title || projectName(other.cwd) != project {
-			continue
-		}
-		if worktree == "" {
-			worktree = m.displayWorktree(agent)
-		}
-		if m.displayWorktree(other) == worktree {
-			return true
-		}
+// fitCell marks a value cut to its cell with …; cell() keeps one column as the gap.
+func fitCell(value string, width int) string {
+	return ansi.Truncate(safeText(value), max(0, width-1), "…")
+}
+
+// fitWhere shortens the session name with … so the window stays visible.
+func fitWhere(where string, width int) string {
+	index := strings.LastIndex(where, ":")
+	if ansi.StringWidth(where) <= width || index < 0 {
+		return where
 	}
-	return false
+	tail := where[index:]
+	return ansi.Truncate(where[:index], max(1, width-ansi.StringWidth(tail)), "…") + tail
+}
+
+// dashCell mutes the "-" placeholder.
+func dashCell(style lipgloss.Style, value string, width int, background *lipgloss.AdaptiveColor) string {
+	if value == "-" {
+		style = mutedStyle
+	}
+	return renderCell(style, value, width, background)
 }
 
 func (m dashboardModel) displayWorktree(item item) string {

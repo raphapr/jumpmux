@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -9,15 +10,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 //go:embed extension/jumpmux-status.ts
@@ -198,7 +205,7 @@ func listLiveAgents() ([]item, error) {
 		title := strings.TrimSpace(state.Title)
 		if title != "" {
 			title = "π - " + title
-		} else {
+		} else if title = sessionPromptTitle(state.SessionFile); title == "" {
 			title = cmp.Or(
 				strings.TrimSpace(pane.Title),
 				strings.TrimSpace(pane.WindowName),
@@ -232,6 +239,95 @@ func listLiveAgents() ([]item, error) {
 		return agents[i].updated.After(agents[j].updated)
 	})
 	return agents, nil
+}
+
+type promptTitleEntry struct {
+	size  int64
+	title string
+}
+
+var promptTitles = struct {
+	sync.Mutex
+	entries map[string]promptTitleEntry
+}{entries: map[string]promptTitleEntry{}}
+
+var promptURL = regexp.MustCompile(`https?://[^\s<>"']+`)
+
+// sessionPromptTitle names an unnamed agent by the first prompt in its Pi
+// session file. A found title is kept; a miss is retried once the file grows.
+func sessionPromptTitle(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	promptTitles.Lock()
+	defer promptTitles.Unlock()
+	if entry, ok := promptTitles.entries[path]; ok && (entry.title != "" || entry.size == info.Size()) {
+		return entry.title
+	}
+	title := readSessionPromptTitle(path)
+	promptTitles.entries[path] = promptTitleEntry{size: info.Size(), title: title}
+	return title
+}
+
+// readSessionPromptTitle reads only the head of the session file: the first
+// prompt follows a few short header entries, and later entries can be large.
+func readSessionPromptTitle(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	reader := bufio.NewReader(io.LimitReader(file, 2<<20))
+	for range 64 {
+		line, err := reader.ReadBytes('\n')
+		var entry struct {
+			Type    string `json:"type"`
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &entry) == nil && entry.Type == "message" && entry.Message.Role == "user" {
+			var text string
+			var parts []struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(entry.Message.Content, &text) != nil && json.Unmarshal(entry.Message.Content, &parts) == nil {
+				for _, part := range parts {
+					text += part.Text + "\n"
+				}
+			}
+			if title := promptTitle(text); title != "" {
+				return title
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return ""
+}
+
+// promptTitle shortens a prompt to its first non-empty line, with each URL
+// reduced to its last path part so a ticket link reads as the ticket key.
+func promptTitle(prompt string) string {
+	for _, line := range strings.Split(prompt, "\n") {
+		line = promptURL.ReplaceAllStringFunc(line, func(raw string) string {
+			trimmed := strings.TrimRight(raw, ".,;:)")
+			name := trimmed
+			if parsed, err := url.Parse(trimmed); err == nil {
+				if name = pathpkg.Base(parsed.Path); name == "." || name == "/" {
+					name = parsed.Host
+				}
+			}
+			return name + raw[len(trimmed):]
+		})
+		if line = strings.Join(strings.Fields(line), " "); line != "" {
+			return ansi.Truncate(line, 100, "…")
+		}
+	}
+	return ""
 }
 
 // attentionRank orders agents by how much they need the user: an open

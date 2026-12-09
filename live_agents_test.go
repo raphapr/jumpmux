@@ -615,3 +615,56 @@ esac
 		t.Fatalf("copied the global format into the window:\n%s", data)
 	}
 }
+
+func TestUnnamedAgentsAreTitledByTheirFirstPrompt(t *testing.T) {
+	for prompt, want := range map[string]string{
+		"optimize the skill": "optimize the skill",
+		"\n  draft   an issue \nLeo [4:12 PM] pasted chat":                  "draft an issue",
+		"for https://example.atlassian.net/browse/PLATFORM-8139, remove it": "for PLATFORM-8139, remove it",
+		"see https://example.com/ and https://example.com/a/b.":             "see example.com and b.",
+		"  \n\t\n":                  "",
+		strings.Repeat("long ", 40): strings.TrimSuffix(strings.Repeat("long ", 20), " ")[:99] + "…",
+	} {
+		if got := promptTitle(prompt); got != want {
+			t.Errorf("promptTitle(%q) = %q, want %q", prompt, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	header := `{"type":"session","version":3}` + "\n" + `{"type":"model_change"}` + "\nnot json\n"
+	write := func(name, body string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	parts := write("parts.jsonl", header+`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"not this"}]}}`+"\n"+
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"fix the\nflaky test"}]}}`+"\n"+
+		`{"type":"message","message":{"role":"user","content":"second prompt"}}`+"\n")
+	if got := sessionPromptTitle(parts); got != "fix the" {
+		t.Fatalf("first prompt from content parts = %q", got)
+	}
+	plain := write("plain.jsonl", header+`{"type":"message","message":{"role":"user","content":"plain string prompt"}}`)
+	if got := sessionPromptTitle(plain); got != "plain string prompt" {
+		t.Fatalf("first prompt from a string without a trailing newline = %q", got)
+	}
+	if got := sessionPromptTitle(filepath.Join(dir, "missing.jsonl")) + sessionPromptTitle("") + sessionPromptTitle(dir); got != "" {
+		t.Fatalf("unreadable session file gave a title: %q", got)
+	}
+
+	// A session with no prompt yet is read again once it grows; a found title is kept.
+	fresh := write("fresh.jsonl", header)
+	if got := sessionPromptTitle(fresh); got != "" {
+		t.Fatalf("session without a prompt = %q", got)
+	}
+	write("fresh.jsonl", header+`{"type":"message","message":{"role":"user","content":"late prompt"}}`+"\n")
+	if got := sessionPromptTitle(fresh); got != "late prompt" {
+		t.Fatalf("grown session = %q", got)
+	}
+	write("fresh.jsonl", header)
+	if got := sessionPromptTitle(fresh); got != "late prompt" {
+		t.Fatalf("found title was not kept: %q", got)
+	}
+}

@@ -9,7 +9,7 @@ Inspired by [workmux](https://github.com/raine/workmux) and [sesh](https://githu
 <details>
 <summary><strong>Agents</strong></summary>
 
-Open Pi panes with Project, Worktree, Git, PR, Status, Time, and Title columns.
+Open Pi panes with Project, Branch, Git, PR, Where, Status, Time, and Title columns.
 
 ![Agents tab showing Pi agent status and a live pane preview](docs/images/agents.png)
 
