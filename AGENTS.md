@@ -18,6 +18,7 @@ jumpmux is a Go 1.24 Bubble Tea dashboard for Git worktrees, live Pi agents, and
 - `dashboard_format.go`: cells, status formatting, ANSI handling, and icons.
 - `config.go`, `scope.go`, `theme.go`, `preview_size.go`: persisted user settings.
 - `tmux_sessions.go`: session configuration, discovery, activation, rename, and removal.
+- `clone.go`: GitHub repository names, clone paths, and cloning into the ghq layout.
 - `live_agents.go`: Pi lifecycle state and tmux status integration.
 - `worktree_actions.go`: confirmed worktree mutations and safety checks.
 - `pull_requests.go`, `git_cache.go`: GitHub status lookup and persisted Git/PR caches.

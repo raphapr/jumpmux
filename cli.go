@@ -488,7 +488,7 @@ func runDestructiveWorktreeCommand(cwd string, args []string) error {
 
 func runSessionCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: jumpmux session <list|open|last|rename|remove>")
+		return errors.New("usage: jumpmux session <list|open|clone|last|rename|remove>")
 	}
 	switch args[0] {
 	case "list":
@@ -502,6 +502,11 @@ func runSessionCommand(args []string) error {
 			return err
 		}
 		return jump(selected)
+	case "clone":
+		if len(args) != 2 {
+			return errors.New("usage: jumpmux session clone <owner/repo>")
+		}
+		return cloneAndOpen(args[1])
 	case "last":
 		if len(args) != 1 {
 			return errors.New("usage: jumpmux session last")

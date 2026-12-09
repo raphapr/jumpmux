@@ -10,6 +10,7 @@ jumpmux -t sessions        # open the Sessions tab (`--tab` also works)
 jumpmux session list       # print sessions (`--json` for scripts)
 jumpmux session open dev
 jumpmux session last       # switch to the previous tmux session
+jumpmux session clone loadsmart/api   # clone if needed, then open its session
 jumpmux agent list
 jumpmux agent open <session-id|pane-id>
 jumpmux agent new "fix the flaky cache test"
@@ -22,6 +23,8 @@ jumpmux --help
 ```
 
 Worktree `remove`, `cleanup`, `rebase`, and `merge`, plus Session `remove`, ask for confirmation. For non-interactive use, append `--yes` as the final argument.
+
+`jumpmux session clone <owner/repo>` needs `sessions.clone_root` in the [configuration](configuration.md). It asks GitHub for the exact name, clones with `gh repo clone` into `<clone_root>/github.com/<owner>/<repo>`, the layout ghq uses, then opens the repository's session. An existing clone opens without cloning again. A different directory at that path is refused and left alone. If the clone fails or you press `Ctrl+C`, jumpmux removes the directory it created. The session reuses the name discovery would give it; when that name belongs to another path, the parent folder is prefixed, as in `loadsmart-api`.
 
 `jumpmux worktree remove <id>` refuses a worktree with changed or untracked files. Add `--stash` to save them in the Git stash first, or `--force` to discard them, as in `jumpmux worktree remove <id> --stash --yes`. Ignored files, such as `.env` or `node_modules/`, are deleted in every mode and never stashed; the confirmation names them first, and with `--yes` jumpmux prints them after removal.
 
