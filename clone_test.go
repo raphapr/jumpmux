@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func writeFakeGH(t *testing.T, script string) {
@@ -138,5 +142,197 @@ func TestClonedSessionReusesDiscoveryNames(t *testing.T) {
 	// A clone that is already a configured session opens that session.
 	if session, err = clonedSession(other); err != nil || session.target != "api" || session.sessionSource != "config" {
 		t.Fatalf("configured clone session = %#v, %v", session, err)
+	}
+}
+
+func resetRemoteRepositories(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	cache := &remoteRepositories
+	cache.Lock()
+	cache.loaded, cache.owners, cache.refreshing, cache.retryAfter, cache.err = false, nil, false, time.Time{}, nil
+	cache.Unlock()
+}
+
+func TestRemoteRepositoriesAreCachedAndRetried(t *testing.T) {
+	resetRemoteRepositories(t)
+	writeFakeGH(t, `case "$3" in
+loadsmart) printf 'loadsmart/api\nloadsmart/web\nnot a name\n' ;;
+*) echo "HTTP 403: SSO required" >&2; exit 1 ;;
+esac
+`)
+	refreshRemoteRepositories([]string{"loadsmart"})
+	names, err := remoteRepositoryNames([]string{"Loadsmart"})
+	if err != nil || strings.Join(names, ",") != "loadsmart/api,loadsmart/web" {
+		t.Fatalf("names = %q, %v", names, err)
+	}
+	// A fresh list starts no refresh, and the file is private.
+	if remoteRepositories.refreshing {
+		t.Fatal("fresh list started a refresh")
+	}
+	path, _ := remoteRepositoriesPath()
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("cache file = %v, %v", info, err)
+	}
+
+	// A failed owner keeps the other lists, reports gh's error, and waits before retrying.
+	refreshRemoteRepositories([]string{"loadsmart", "private-org"})
+	names, err = remoteRepositoryNames([]string{"loadsmart", "private-org"})
+	if err == nil || !strings.Contains(err.Error(), "list private-org repositories: HTTP 403: SSO required") || len(names) != 2 {
+		t.Fatalf("after failure = %q, %v", names, err)
+	}
+	if remoteRepositories.refreshing {
+		t.Fatal("failed listing retried at once")
+	}
+
+	// A new process reads the file, and a missing owner refreshes in the background.
+	resetRemoteRepositories(t)
+	if names, _ := remoteRepositoryNames([]string{"loadsmart"}); len(names) != 0 {
+		t.Fatalf("names before the first listing = %q", names)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if names, _ := remoteRepositoryNames([]string{"loadsmart"}); len(names) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background listing never landed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRemoteSessionsSkipClonedExcludedAndKnownPaths(t *testing.T) {
+	resetRemoteRepositories(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	root := t.TempDir()
+	writeSessionsConfig(t, "[sessions]\nexclude = ['^legacy$']\nclone_root = \""+root+"\"\nclone_owners = [\"loadsmart\"]\n")
+	cache := &remoteRepositories
+	cache.Lock()
+	cache.loaded = true
+	cache.owners = map[string]remoteOwnerList{"loadsmart": {Updated: time.Now(), Repositories: []string{"loadsmart/api", "loadsmart/cloned", "loadsmart/legacy", "loadsmart/known", "loadsmart/.github"}}}
+	cache.Unlock()
+	if err := os.MkdirAll(clonePath(root, "loadsmart", "cloned"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existing := []item{{kind: "tmux-session", target: "known", cwd: clonePath(root, "loadsmart", "known")}}
+	rows, err := remoteSessions(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, row := range rows {
+		got = append(got, row.title)
+		if row.sessionSource != "remote" || row.target != row.cwd || row.cwd != clonePath(root, "loadsmart", strings.TrimPrefix(row.title, "loadsmart/")) {
+			t.Errorf("remote row = %#v", row)
+		}
+	}
+	if strings.Join(got, ",") != "loadsmart/api,loadsmart/.github" {
+		t.Fatalf("remote rows = %q", got)
+	}
+}
+
+func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
+	local := item{kind: "tmux-session", target: "api", title: "api", cwd: "/src/api", sessionSource: "discovered"}
+	remote := item{kind: "tmux-session", target: "/src/github.com/loadsmart/api-gateway", title: "loadsmart/api-gateway", cwd: "/src/github.com/loadsmart/api-gateway", sessionSource: "remote"}
+	model := newDashboard("/repo")
+	model.width, model.height, model.tab = 100, 24, tabSessions
+	model.sessions, model.sessionsLoaded = []item{remote, local}, true
+
+	// Without a search, remote rows are hidden and not counted.
+	if rows := model.rows(); len(rows) != 1 || rows[0].target != "api" {
+		t.Fatalf("rows without search = %#v", rows)
+	}
+	if labels := model.tabLabels(); !strings.Contains(labels[tabSessions], "0/1") {
+		t.Fatalf("sessions label = %q", labels[tabSessions])
+	}
+	// A search lists them below local rows, even with a closer match.
+	model.query = "api-gateway"
+	if rows := model.rows(); len(rows) != 1 || rows[0].sessionSource != "remote" {
+		t.Fatalf("remote search = %#v", rows)
+	}
+	model.query = "api"
+	rows := model.rows()
+	if len(rows) != 2 || rows[0].target != "api" || rows[1].sessionSource != "remote" {
+		t.Fatalf("mixed search = %#v", rows)
+	}
+	// A remote name containing the query beats a loose fuzzy match of a local row.
+	saved := model.sessions
+	model.sessions = []item{
+		{kind: "tmux-session", target: "ai-connectors", title: "ai-connectors", cwd: "/src/github.com/loadsmart/ai-connectors", sessionSource: "discovered"},
+		{kind: "tmux-session", target: "/src/github.com/loadsmart/arachne", title: "loadsmart/arachne", cwd: "/src/github.com/loadsmart/arachne", sessionSource: "remote"},
+	}
+	model.query = "arachne"
+	if rows := model.rows(); len(rows) != 2 || rows[0].title != "loadsmart/arachne" {
+		t.Fatalf("exact remote below loose local = %#v", rows)
+	}
+	model.sessions = saved
+	model.query = "api"
+	rows = model.rows()
+	if line := ansi.Strip(model.tableRow(rows[1], 1, 100, model.columns(100, rows))); !strings.Contains(line, "loadsmart/api-gateway") || !strings.Contains(line, "remote, not cloned") {
+		t.Fatalf("remote row = %q", line)
+	}
+
+	// Enter asks first; a second Enter starts the clone.
+	model.index = 1
+	updated, command := model.executeAction(menuOpen)
+	model = updated.(dashboardModel)
+	if model.action != actionCloneRepository || command != nil || model.actionTarget.title != "loadsmart/api-gateway" {
+		t.Fatalf("Enter on remote row = action %d, command %v", model.action, command != nil)
+	}
+	if prompt := strings.Join(model.promptLines(false), "\n"); !strings.Contains(prompt, "Will clone loadsmart/api-gateway from GitHub into /src/github.com/loadsmart/api-gateway.") {
+		t.Fatalf("clone prompt = %q", prompt)
+	}
+	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "Clone loadsmart/api-gateway?") {
+		t.Fatalf("clone footer = %q", footer)
+	}
+	start := func(model dashboardModel) dashboardModel {
+		t.Helper()
+		model.action, model.actionTarget = actionCloneRepository, remote
+		updated, command := model.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+		next := updated.(dashboardModel)
+		if next.action != actionCloning || command == nil || next.cloneCancel == nil {
+			t.Fatalf("confirm = action %d", next.action)
+		}
+		return next
+	}
+	cloning := start(model)
+	if footer := ansi.Strip(cloning.renderFooter(100)); !strings.Contains(footer, "Cloning loadsmart/api-gateway…") {
+		t.Fatalf("cloning footer = %q", footer)
+	}
+
+	// Esc stops the clone, and its late result is ignored.
+	updated, _ = cloning.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	stopped := updated.(dashboardModel)
+	if stopped.action != actionNone || stopped.notice != "Clone cancelled" {
+		t.Fatalf("Esc = action %d, notice %q", stopped.action, stopped.notice)
+	}
+	updated, command = stopped.Update(cloneDoneMsg{request: cloning.cloneRequest, err: errors.New("stopped")})
+	if next := updated.(dashboardModel); next.err != nil || command != nil {
+		t.Fatalf("late result applied: %v", next.err)
+	}
+
+	// A failed clone shows its error and resumes.
+	cloning = start(stopped)
+	updated, _ = cloning.Update(cloneDoneMsg{request: cloning.cloneRequest - 1, err: errors.New("old")})
+	if updated.(dashboardModel).action != actionCloning {
+		t.Fatal("a replaced clone's result ended the current clone")
+	}
+	updated, _ = cloning.Update(cloneDoneMsg{request: cloning.cloneRequest, err: errors.New("clone loadsmart/api-gateway: denied")})
+	if next := updated.(dashboardModel); next.action != actionNone || next.err == nil {
+		t.Fatalf("failed clone = action %d, err %v", next.action, next.err)
+	}
+
+	// Ctrl+C waits for the clone to stop, then quits.
+	cloning = start(stopped)
+	updated, command = cloning.handleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
+	waiting := updated.(dashboardModel)
+	if command != nil || !waiting.cloneQuit {
+		t.Fatal("Ctrl+C quit before the clone stopped")
+	}
+	if _, command = waiting.Update(cloneDoneMsg{request: waiting.cloneRequest, err: errors.New("stopped")}); command == nil {
+		t.Fatal("no quit after the clone stopped")
+	} else if _, ok := command().(tea.QuitMsg); !ok {
+		t.Fatal("clone result did not quit")
 	}
 }

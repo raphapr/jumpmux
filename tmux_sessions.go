@@ -411,11 +411,13 @@ func listSessions(includeServer bool) ([]item, error) {
 }
 
 func sessionSortRank(session item) int {
-	if session.muxSessionID != "" {
+	switch {
+	case session.muxSessionID != "":
 		return 0
-	}
-	if session.sessionSource == "config" {
+	case session.sessionSource == "config":
 		return 1
+	case session.sessionSource == "remote":
+		return 3
 	}
 	return 2
 }
@@ -486,6 +488,9 @@ func sessionByName(name string) (tmuxSession, bool, error) {
 }
 
 func jumpTmuxSession(selected item) error {
+	if selected.sessionSource == "remote" {
+		return errors.New("repository is not cloned; clone it first")
+	}
 	if selected.muxSessionID != "" && !validTmuxSessionID(selected.muxSessionID) {
 		return fmt.Errorf("invalid tmux session ID %q", selected.muxSessionID)
 	}

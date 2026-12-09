@@ -148,6 +148,11 @@ type dashboardModel struct {
 	mergedTargets []item
 	mergedSkips   []string
 	mergedRequest uint64
+
+	// cloneCancel stops the clone in flight; cloneQuit quits once it stopped.
+	cloneCancel  context.CancelFunc
+	cloneRequest uint64
+	cloneQuit    bool
 }
 
 type dashboardData struct {
@@ -187,6 +192,8 @@ const (
 	actionMarkAgentSeen
 	actionRemoveAgent
 	actionRemoveMerged
+	actionCloneRepository
+	actionCloning
 	actionFetch // tags a fetch result; never a prompt
 	actionRunning
 )
@@ -237,6 +244,14 @@ type removeChangesMsg struct {
 type mergedChecksMsg struct {
 	request uint64
 	skips   []string
+}
+
+// cloneDoneMsg ends a clone started from Sessions; request rejects a clone
+// that was cancelled or replaced.
+type cloneDoneMsg struct {
+	request uint64
+	session item
+	err     error
 }
 
 // agentNameMsg carries a branch suggestion; request rejects stale or cancelled lookups.
@@ -560,6 +575,10 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 			return worktreeActionMsg{notice: "Opened previous session", quit: true, err: switchToLastTmuxSession()}
 		}
 	case menuOpen:
+		if ok && selected.sessionSource == "remote" {
+			m.action, m.actionTarget = actionCloneRepository, selected
+			return m, nil
+		}
 		if ok {
 			m.action, m.err = actionRunning, nil
 			return m, tea.Exec(dashboardJumpCommand{selected}, func(err error) tea.Msg {
@@ -977,6 +996,15 @@ func refreshAgentGit(agents []item) tea.Cmd {
 func refreshSessions(generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		sessions, err := listSessions(false)
+		if sessions != nil {
+			remote, remoteErr := remoteSessions(sessions)
+			sessions = append(sessions, remote...)
+			if err == nil {
+				err = remoteErr
+			} else if remoteErr != nil {
+				err = fmt.Errorf("%v; %v", err, remoteErr)
+			}
+		}
 		return sessionDataMsg{generation: generation, sessions: sessions, err: err}
 	}
 }
@@ -1156,8 +1184,11 @@ func failedChecksPreviewStyled(names []string) string {
 
 func sessionPreview(item item, request uint64) previewData {
 	lines := []string{"Inactive (Enter creates it)"}
-	if item.muxSessionID != "" {
+	switch {
+	case item.muxSessionID != "":
 		lines = []string{"Loading pane…"}
+	case item.sessionSource == "remote":
+		lines = []string{"Not cloned. Enter clones " + safeText(item.title), "into " + safeText(compactHome(item.cwd)) + "."}
 	}
 	return previewData{
 		request: request, target: item.target, kind: item.kind,
@@ -1811,6 +1842,22 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case cloneDoneMsg:
+		if m.cloneQuit {
+			return m, tea.Quit
+		}
+		if msg.request != m.cloneRequest || m.action != actionCloning {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.action, m.err = actionNone, msg.err
+			cmd := m.resumeRefreshes()
+			return m, cmd
+		}
+		m.action = actionRunning
+		return m, tea.Exec(dashboardJumpCommand{msg.session}, func(err error) tea.Msg {
+			return worktreeActionMsg{quit: true, err: err}
+		})
 	case agentNameMsg:
 		if msg.request != m.agentNameRequest || m.action != actionAgentNaming {
 			return m, nil
@@ -2018,6 +2065,12 @@ func (m dashboardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "ctrl+c" {
+		// Wait for a clone to stop, so it can remove its partial directory.
+		if m.action == actionCloning {
+			m.cloneCancel()
+			m.cloneQuit = true
+			return m, nil
+		}
 		return m, tea.Quit
 	}
 	if m.width < 40 || m.height < 10 {
@@ -2468,6 +2521,15 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.cancelAgentInput()
 		}
 		return m, nil
+	case actionCloning:
+		if key == "esc" {
+			m.cloneCancel()
+			m.action = actionNone
+			m.setNotice("Clone cancelled")
+			cmd := m.resumeRefreshes()
+			return m, cmd
+		}
+		return m, nil
 	case actionAgentPrompt, actionAgentBranch:
 		switch key {
 		case "esc":
@@ -2542,6 +2604,12 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			cmd := m.resumeRefreshes()
 			return m, cmd
 		}
+		if m.action == actionCloneRepository {
+			if key != "enter" {
+				return m, nil
+			}
+			return m.startClone()
+		}
 		// r re-checks changes and panes, as the pane-blocked prompt suggests.
 		if m.action == actionRemoveWorktree && key == "r" {
 			cmd := m.beginRemove(m.actionTarget)
@@ -2603,7 +2671,7 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // confirming reports whether a destructive action is waiting for Enter.
 func (m dashboardModel) confirming() bool {
 	switch m.action {
-	case actionRemoveWorktree, actionRemoveSession, actionRemoveAgent, actionCleanupWorktree, actionRebaseWorktree, actionMergeWorktree, actionRemoveMerged:
+	case actionRemoveWorktree, actionRemoveSession, actionRemoveAgent, actionCleanupWorktree, actionRebaseWorktree, actionMergeWorktree, actionRemoveMerged, actionCloneRepository:
 		return true
 	default:
 		return false
@@ -2778,7 +2846,7 @@ func helpSections() []helpSection {
 		}},
 		{"Sessions tab", tabSessions, []helpRow{
 			{"type", "Search (every letter except O, P)"},
-			{"Enter", "Open the selected session"},
+			{"Enter", "Open the selected session; clone a remote one first"},
 			{"Esc", "Clear the search"},
 			{"Ctrl+j/k", "Move down / up (or Ctrl+n/p)"},
 			{"Home/End", "First / last session"},
@@ -2787,7 +2855,7 @@ func helpSections() []helpSection {
 			{"Ctrl+r", "Kill the session (asks first)"},
 			{"Ctrl+f", "Cycle the source filter"},
 			{"Ctrl+g", "Grouped or recent order"},
-			{"icons", dashboardIcon(" live   configured   discovered", "L live  C configured  R discovered")},
+			{"icons", dashboardIcon(" live   configured   discovered   remote", "L live  C configured  R discovered  + remote")},
 		}},
 		{"Everywhere", tabCount, []helpRow{
 			{"j/k, ↓/↑", "Move down / up (Agents, Worktrees)"},
@@ -2931,6 +2999,10 @@ func (m dashboardModel) rows() []item {
 		rows = m.worktrees
 	case tabSessions:
 		rows = slices.DeleteFunc(slices.Clone(m.sessions), func(item item) bool {
+			// Uncloned repositories appear only while searching.
+			if item.sessionSource == "remote" && m.query == "" {
+				return true
+			}
 			switch m.sessionFilter {
 			case sessionFilterLive:
 				return item.muxSessionID == ""
@@ -2940,9 +3012,8 @@ func (m dashboardModel) rows() []item {
 				return item.sessionSource != "config"
 			case sessionFilterDiscovered:
 				return item.sessionSource != "discovered"
-			default:
-				return false
 			}
+			return false
 		})
 	}
 	if m.query == "" {
@@ -2976,7 +3047,45 @@ func (m dashboardModel) rows() []item {
 	for _, match := range matches {
 		filtered = append(filtered, rows[match.Index])
 	}
+	if m.tab == tabSessions {
+		query := strings.ToLower(m.query)
+		slices.SortStableFunc(filtered, func(a, b item) int {
+			return cmp.Compare(sessionSearchTier(a, query), sessionSearchTier(b, query))
+		})
+	}
 	return filtered
+}
+
+// sessionSearchTier keeps a session whose name contains the query above an
+// uncloned repository, and an uncloned repository that contains it above a
+// loose fuzzy match. Typing a name you have and pressing Enter never clones.
+func sessionSearchTier(session item, query string) int {
+	tier := 0
+	if !strings.Contains(strings.ToLower(session.title), query) {
+		tier = 2
+	}
+	if session.sessionSource == "remote" {
+		tier++
+	}
+	return tier
+}
+
+// startClone clones the confirmed remote row, then opens its session.
+func (m dashboardModel) startClone() (tea.Model, tea.Cmd) {
+	target := m.actionTarget
+	ctx, cancel := context.WithTimeout(context.Background(), cloneTimeout)
+	m.cloneRequest++
+	request := m.cloneRequest
+	m.action, m.cloneCancel, m.err = actionCloning, cancel, nil
+	return m, func() tea.Msg {
+		defer cancel()
+		err := cloneRepository(ctx, target.title, target.cwd)
+		var session item
+		if err == nil {
+			session, err = clonedSession(target.cwd)
+		}
+		return cloneDoneMsg{request: request, session: session, err: err}
+	}
 }
 
 func (m dashboardModel) selected() (item, bool) {

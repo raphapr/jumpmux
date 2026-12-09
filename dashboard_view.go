@@ -126,22 +126,25 @@ func (m dashboardModel) modeLabel() string {
 }
 
 func (m dashboardModel) tabLabels() [tabCount]string {
-	liveSessions := 0
+	liveSessions, localSessions := 0, 0
 	for _, session := range m.sessions {
 		if session.muxSessionID != "" {
 			liveSessions++
+		}
+		if session.sessionSource != "remote" {
+			localSessions++
 		}
 	}
 	labels := [tabCount]string{
 		fmt.Sprintf("Agents %d", len(m.agents)),
 		fmt.Sprintf("Worktrees %d", len(m.worktrees)),
-		fmt.Sprintf("Sessions %d/%d", liveSessions, len(m.sessions)),
+		fmt.Sprintf("Sessions %d/%d", liveSessions, localSessions),
 	}
 	switch m.tab {
 	case tabAgents:
 		labels[tabAgents] = fmt.Sprintf("[Agents %d · %s]", len(m.agents), m.scope.displayLabel())
 	case tabSessions:
-		labels[tabSessions] = fmt.Sprintf("[Sessions %d/%d · %s]", liveSessions, len(m.sessions), m.sessionFilter.label())
+		labels[tabSessions] = fmt.Sprintf("[Sessions %d/%d · %s]", liveSessions, localSessions, m.sessionFilter.label())
 	default:
 		labels[m.tab] = "[" + labels[m.tab] + "]"
 		// Only the wider scope is labeled; one repository is the usual view.
@@ -161,7 +164,7 @@ func (m dashboardModel) tabLabels() [tabCount]string {
 	if m.tab == tabSessions && 2+ansi.StringWidth(strings.Join(labels[:], " │ ")) > m.width {
 		labels[tabAgents] = fmt.Sprintf("A %d", len(m.agents))
 		labels[tabWorktrees] = fmt.Sprintf("W %d", len(m.worktrees))
-		labels[tabSessions] = fmt.Sprintf("[S %d/%d %s]", liveSessions, len(m.sessions), m.sessionFilter.label())
+		labels[tabSessions] = fmt.Sprintf("[S %d/%d %s]", liveSessions, localSessions, m.sessionFilter.label())
 	}
 	return labels
 }
@@ -437,8 +440,11 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 		if !item.lastAttached.IsZero() {
 			last = relativeAge(item.lastAttached)
 		}
-		name := icon + " " + item.title
-		line += renderCell(style, name, c.name, background) + renderCell(textStyle, compactHome(item.cwd), c.path, background)
+		name, path := icon+" "+item.title, compactHome(item.cwd)
+		if item.sessionSource == "remote" {
+			path = "remote, not cloned"
+		}
+		line += renderCell(style, name, c.name, background) + renderCell(textStyle, path, c.path, background)
 		if c.agents > 0 {
 			line += sessionAgentsCell(m.sessionAgents(item), c.agents, m.now, background)
 		}
@@ -639,6 +645,8 @@ func (m dashboardModel) renderPreview(width int) string {
 			title = "Add worktree"
 		case actionRemoveSession:
 			title = "Remove session"
+		case actionCloneRepository:
+			title = "Clone repository"
 		case actionRemoveAgent:
 			title = "Remove agent"
 		case actionCleanupWorktree:
@@ -718,6 +726,8 @@ func (m dashboardModel) previewTitle(selected item, title string) string {
 			state = "live"
 		} else if selected.sessionSource == "config" {
 			state = "configured"
+		} else if selected.sessionSource == "remote" {
+			state = "remote"
 		} else {
 			state = "discovered"
 		}
@@ -941,6 +951,11 @@ func (m dashboardModel) promptLines(compact bool) []string {
 			"Will close Pi in tmux pane " + safeText(target.pane) + ".",
 			"Other panes and the worktree stay.",
 		}
+	case actionCloneRepository:
+		return []string{
+			"Will clone " + safeText(target.title) + " from GitHub into " + safeText(compactHome(target.cwd)) + ".",
+			"Then opens its tmux session. Esc stops the clone.",
+		}
 	case actionRemoveSession:
 		return []string{
 			"Will kill tmux session " + safeText(target.title) + ".",
@@ -1114,6 +1129,8 @@ func (m dashboardModel) renderFooter(width int) string {
 		return padANSI("  "+infoStyle.Render("Working…"), width)
 	case actionAgentNaming:
 		return padANSI("  "+infoStyle.Render("Naming branch…")+"  "+footerCommand("Esc", "Cancel"), width)
+	case actionCloning:
+		return padANSI("  "+infoStyle.Render("Cloning "+safeText(m.actionTarget.title)+"…")+"  "+footerCommand("Esc", "Cancel"), width)
 	}
 	if m.action == actionRemoveMerged {
 		keys, question := footerCommand("Esc", "Cancel"), ""
@@ -1128,10 +1145,12 @@ func (m dashboardModel) renderFooter(width int) string {
 	}
 	if m.confirming() {
 		name, verb, key := m.displayWorktree(m.actionTarget), "Remove", "Enter"
-		if m.action == actionRemoveSession || m.action == actionRemoveAgent {
+		if m.action == actionRemoveSession || m.action == actionRemoveAgent || m.action == actionCloneRepository {
 			name = m.actionTarget.title
 		}
 		switch m.action {
+		case actionCloneRepository:
+			verb = "Clone"
 		case actionCleanupWorktree:
 			name, verb = "stale record", "Clean up"
 		case actionRebaseWorktree:
@@ -1307,6 +1326,8 @@ func sessionIcon(session item) (string, lipgloss.Style) {
 		return dashboardIcon("", "L"), infoStyle
 	case session.sessionSource == "config":
 		return dashboardIcon("", "C"), mutedStyle
+	case session.sessionSource == "remote":
+		return dashboardIcon("\uf0ed", "+"), mutedStyle
 	default:
 		return dashboardIcon("", "R"), mutedStyle
 	}

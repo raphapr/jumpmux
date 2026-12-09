@@ -20,6 +20,7 @@ worktrees = ["number", "project", "worktree", "git", "pr", "mux", "age", "agent"
 exclude = []
 discovery_command = ["ghq", "list", "-p"]
 clone_root = "~/repos"
+clone_owners = ["loadsmart"]
 
 [[sessions.entries]]
 name = "api"
@@ -40,6 +41,7 @@ name_command = ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--
 - `sessions.exclude` accepts regular expressions. Use `^name$` for an exact match.
 - `sessions.discovery_command` runs the first array value as an executable and passes the rest as arguments. The command must print one absolute, existing directory per line. jumpmux expands a leading `~` in the executable path and runs the command without a shell. If the command fails, configured and live sessions still load and the error appears in the footer.
 - `sessions.clone_root` is where [`session clone`](cli.md#usage) puts repositories, as `<clone_root>/github.com/<owner>/<repo>`. It must be absolute or start with `~`. No default.
+- `sessions.clone_owners` lists GitHub owners whose uncloned repositories the Sessions search offers to clone. It requires `clone_root`. See [Sessions](dashboard.md#sessions).
 - Each `sessions.entries` item needs a unique name and an existing path. Paths support environment variables and a leading `~`. Unknown session keys cause an error.
 - `[agent]` configures [`agent new`](cli.md#start-an-agent-from-a-prompt). The values above are the defaults.
   - `agent.command` starts the agent. It accepts `{prompt}`, `{prompt_file}`, `{branch}`, and `{session}` placeholders; `{session}` is the project's tmux session name. Without a prompt, arguments that contain `{prompt}` or `{prompt_file}` are dropped. If no argument references the prompt, jumpmux appends the prompt text as the last argument.
