@@ -1003,7 +1003,8 @@ func (m *dashboardModel) queueRefreshes() []tea.Cmd {
 		m.agentsInFlight = true
 		commands = append(commands, refreshAgents())
 	}
-	if !m.worktreesInFlight {
+	// Sessions shows no worktree data; switching tabs refreshes it right away.
+	if !m.worktreesInFlight && m.tab != tabSessions {
 		m.worktreesInFlight = true
 		m.worktreeGeneration++
 		commands = append(commands, m.refreshWorktrees())

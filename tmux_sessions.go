@@ -70,6 +70,7 @@ type sessionEntry struct {
 type discoveredSessionsEntry struct {
 	expires  time.Time
 	sessions []configuredSession
+	err      error
 }
 
 var discoveredSessionsCache struct {
@@ -270,8 +271,20 @@ func discoverSessions(command []string) ([]configuredSession, error) {
 	entry, ok := discoveredSessionsCache.values[key]
 	discoveredSessionsCache.Unlock()
 	if ok && time.Now().Before(entry.expires) {
-		return append([]configuredSession(nil), entry.sessions...), nil
+		return append([]configuredSession(nil), entry.sessions...), entry.err
 	}
+	// Errors are cached too, so a broken command does not run on every refresh.
+	sessions, err := runDiscovery(command)
+	discoveredSessionsCache.Lock()
+	if discoveredSessionsCache.values == nil {
+		discoveredSessionsCache.values = map[string]discoveredSessionsEntry{}
+	}
+	discoveredSessionsCache.values[key] = discoveredSessionsEntry{expires: time.Now().Add(discoveryCacheTTL), sessions: append([]configuredSession(nil), sessions...), err: err}
+	discoveredSessionsCache.Unlock()
+	return sessions, err
+}
+
+func runDiscovery(command []string) ([]configuredSession, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), discoveryTimeout)
 	defer cancel()
 	stdout, stderr := &cappedBuffer{limit: maxDiscoveryOutputSize}, &cappedBuffer{limit: 4096}
@@ -315,12 +328,6 @@ func discoverSessions(command []string) ([]configuredSession, error) {
 		seen[location] = true
 		sessions = append(sessions, configuredSession{name: name, path: location})
 	}
-	discoveredSessionsCache.Lock()
-	if discoveredSessionsCache.values == nil {
-		discoveredSessionsCache.values = map[string]discoveredSessionsEntry{}
-	}
-	discoveredSessionsCache.values[key] = discoveredSessionsEntry{expires: time.Now().Add(discoveryCacheTTL), sessions: append([]configuredSession(nil), sessions...)}
-	discoveredSessionsCache.Unlock()
 	return sessions, nil
 }
 

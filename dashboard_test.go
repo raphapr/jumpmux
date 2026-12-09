@@ -1749,3 +1749,20 @@ func TestSelectionKeepsItsPositionWhenTheSelectedRowCloses(t *testing.T) {
 		t.Fatalf("empty list index = %d", model.index)
 	}
 }
+
+func TestSessionsTabSkipsWorktreeRefreshes(t *testing.T) {
+	model := newDashboard("/repo")
+	model.agentsInFlight, model.worktreesInFlight, model.sessionsInFlight = false, false, false
+	model.tab = tabSessions
+	if commands := model.queueRefreshes(); len(commands) != 2 || model.worktreesInFlight {
+		t.Fatalf("Sessions queued %d refreshes, worktrees in flight %t", len(commands), model.worktreesInFlight)
+	}
+	model.agentsInFlight, model.sessionsInFlight = false, false
+	for _, tab := range []int{tabAgents, tabWorktrees} {
+		model.tab, model.worktreesInFlight = tab, false
+		model.queueRefreshes()
+		if !model.worktreesInFlight {
+			t.Fatalf("tab %d did not refresh worktrees", tab)
+		}
+	}
+}

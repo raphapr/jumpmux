@@ -145,6 +145,20 @@ func TestDiscoverSessionsCachesSuccessfulCommand(t *testing.T) {
 	if got := strings.Count(strings.TrimSpace(string(data)), "run"); got != 1 {
 		t.Fatalf("discover invocations = %d, want 1", got)
 	}
+
+	// A failing command is not rerun on every refresh either.
+	failing := filepath.Join(t.TempDir(), "discover-fails")
+	if err := os.WriteFile(failing, []byte("#!/bin/sh\necho fail >>\"$DISCOVER_LOG\"\necho broken >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if sessions, err := discoverSessions([]string{failing}); err == nil || !strings.Contains(err.Error(), "broken") || sessions != nil {
+			t.Fatalf("failing discovery = %#v, %v", sessions, err)
+		}
+	}
+	if data, err = os.ReadFile(count); err != nil || strings.Count(string(data), "fail") != 1 {
+		t.Fatalf("failing discover invocations = %q, %v", data, err)
+	}
 }
 
 func TestDiscoverSessionsRejectsInvalidOutput(t *testing.T) {
