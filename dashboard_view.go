@@ -319,7 +319,7 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 	if m.tab == tabThreads {
 		// Title, Project, Updated. State shows only when live sessions can be
 		// listed; among closed ones it would be a column of dashes.
-		c := tableColumns{elapsed: 9, project: 8}
+		c := tableColumns{number: 9, elapsed: 9, project: 8}
 		if m.threadFilter != threadFilterClosed {
 			c.status = 6
 		}
@@ -327,10 +327,13 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 			c.project = max(c.project, ansi.StringWidth(agentProject(thread))+2)
 		}
 		c.project = min(c.project, 24)
+		if width < 70 {
+			c.number = 0
+		}
 		if width < 56 {
 			c.project = 0
 		}
-		c.tail = max(1, width-2-c.status-c.project-c.elapsed)
+		c.tail = max(1, width-2-c.number-c.status-c.project-c.elapsed)
 		return c
 	}
 	if m.tab == tabSessions {
@@ -485,7 +488,7 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 func (m dashboardModel) tableHeader(width int, c tableColumns) string {
 	cells := []string{}
 	if m.tab == tabThreads {
-		cells = append(cells, cell("State", c.status), cell("Title", c.tail), cell("Project", c.project), cell("Updated", c.elapsed))
+		cells = append(cells, cell("ID", c.number), cell("State", c.status), cell("Title", c.tail), cell("Project", c.project), cell("Updated", c.elapsed))
 		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
 	}
 	if m.tab == tabSessions {
@@ -528,6 +531,10 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 		title, titleStyle := item.title, textStyle
 		if title == "" {
 			title, titleStyle = "(no prompt yet)", mutedStyle
+		}
+		// The short ID is what jumpmux history open and pi --session take.
+		if c.number > 0 {
+			line += renderCell(mutedStyle, threadShortID(item), c.number, background)
 		}
 		if c.status > 0 {
 			line += renderCell(stateStyle, state, c.status, background)

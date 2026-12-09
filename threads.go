@@ -177,7 +177,7 @@ func threadItem(path string, record threadRecord) item {
 	if title == "" {
 		title = record.Prompt
 	}
-	record.search = strings.ToLower(record.Name + "\n" + record.Prompt + "\n" + record.Reply + "\n" + record.Cwd)
+	record.search = strings.ToLower(record.Name + "\n" + record.Prompt + "\n" + record.Reply + "\n" + record.Cwd + "\n" + record.ID)
 	return item{kind: "thread", target: path, cwd: record.Cwd, title: title, updated: record.Modified, agentSessionID: record.ID, thread: record}
 }
 
@@ -444,6 +444,12 @@ func openThread(thread item, fork bool) error {
 	return openAgentWindow(launch)
 }
 
+// threadShortID is the start of the session ID, enough for jumpmux history
+// open and pi --session in most cases.
+func threadShortID(thread item) string {
+	return thread.agentSessionID[:min(len(thread.agentSessionID), 8)]
+}
+
 // findThread picks the thread whose session ID starts with id.
 func findThread(threads []item, id string) (item, error) {
 	var matches []item
@@ -478,7 +484,7 @@ func runThreadCommand(args []string) error {
 	switch {
 	case args[0] == "list" && len(args) == 1:
 		for _, thread := range threads {
-			fmt.Printf("%-8s %-5s %-10s %s  %s\n", thread.agentSessionID[:min(len(thread.agentSessionID), 8)], threadState(thread), relativeAge(thread.updated), ansi.Truncate(cmp.Or(safeText(thread.title), "(no prompt yet)"), 60, "…"), safeText(compactHome(thread.cwd)))
+			fmt.Printf("%-8s %-5s %-10s %s  %s\n", threadShortID(thread), threadState(thread), relativeAge(thread.updated), ansi.Truncate(cmp.Or(safeText(thread.title), "(no prompt yet)"), 60, "…"), safeText(compactHome(thread.cwd)))
 		}
 		return nil
 	case args[0] == "list" && len(args) == 2 && args[1] == "--json":

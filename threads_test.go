@@ -272,9 +272,22 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 		}
 	}
 	model.width = 110
+	// Each row starts with the short session ID, and the ID can be searched.
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "  ID       State Title") || !strings.Contains(view, "b2       fork  queue timeout fix") {
+		t.Fatalf("ID column:\n%s", view)
+	}
+	model.query = "b2"
+	if got := titles(); got != "b2" {
+		t.Fatalf("ID search = %q", got)
+	}
+	model.query, model.width = "", 64
+	if view := ansi.Strip(model.View()); strings.Contains(view, " ID ") {
+		t.Fatalf("narrow view kept the ID column:\n%s", view)
+	}
+	model.width = 110
 	// Among closed sessions the State column and the default filter are not shown.
 	model.threadFilter = threadFilterClosed
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "[History 3]") || strings.Contains(view, "State") || !strings.Contains(view, "  Title") || strings.Contains(view, "Msgs") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "[History 3]") || strings.Contains(view, "State") || !strings.Contains(view, "  ID       Title") || strings.Contains(view, "Msgs") {
 		t.Fatalf("closed view:\n%s", view)
 	}
 	// A long search keeps its text when the terminal is narrow.
@@ -377,7 +390,7 @@ func TestOpenThreadResumesInTheProjectSession(t *testing.T) {
 	}
 	log := writeFakeTmux(t, `echo "$*" >>"$TMUX_LOG"
 case "$1" in
-list-sessions) printf '$3\x1fproject\x1f%s\n' "$PROJECT" ;;
+list-sessions) printf '$3\037project\037%s\n' "$PROJECT" ;;
 new-window) printf '@5\t%%9\n' ;;
 show-options) echo /bin/sh ;;
 esac
