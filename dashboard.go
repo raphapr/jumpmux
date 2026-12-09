@@ -106,6 +106,7 @@ type dashboardModel struct {
 	preview                                                   previewData
 	previewOffset, diffOff, rightOffset, xOffset, previewSize int
 	previewEnabled                                            [tabCount]bool
+	columnOrder                                               [tabCount][]string
 	previewOverride                                           [tabCount]int8
 	panelFocus, helpOffset                                    int
 	previewFocused, focused                                   bool
@@ -323,7 +324,7 @@ type previewTickMsg uint64
 func newDashboard(cwd string) dashboardModel {
 	nerdFontEnabled = true
 	applyColorScheme(schemeDefault)
-	return dashboardModel{cwd: cwd, now: time.Now(), width: 80, height: 24, previewSize: defaultPreviewSize, previewEnabled: [tabCount]bool{true, true, true}, scheme: schemeDefault, focused: true, worktreeGeneration: 1, agentGit: map[string]item{}, gitCache: map[string]item{}, prCache: map[string]item{}, filterInputs: [tabCount]textinput.Model{newTextInput("/"), newTextInput("/"), newTextInput("search: ")}, themePickerInput: newTextInput("filter: "), actionTextInput: newTextInput(""), agentsInFlight: true, worktreesInFlight: true, sessionsInFlight: true}
+	return dashboardModel{cwd: cwd, now: time.Now(), width: 80, height: 24, previewSize: defaultPreviewSize, previewEnabled: [tabCount]bool{true, true, true}, scheme: schemeDefault, focused: true, columnOrder: defaultColumns, worktreeGeneration: 1, agentGit: map[string]item{}, gitCache: map[string]item{}, prCache: map[string]item{}, filterInputs: [tabCount]textinput.Model{newTextInput("/"), newTextInput("/"), newTextInput("search: ")}, themePickerInput: newTextInput("filter: "), actionTextInput: newTextInput(""), agentsInFlight: true, worktreesInFlight: true, sessionsInFlight: true}
 }
 
 func newTextInput(prompt string) textinput.Model {
@@ -907,7 +908,7 @@ func newDashboardForLaunch(cwd, launchSessionID string) dashboardModel {
 	if configErr != nil {
 		model.err = configErr
 	} else {
-		model.scope, model.scheme, model.previewEnabled = config.defaultScope, config.theme, config.preview
+		model.scope, model.scheme, model.previewEnabled, model.columnOrder = config.defaultScope, config.theme, config.preview, config.columns
 	}
 	nerdFontEnabled = configErr != nil || !config.hasNerdFont || config.nerdFont
 	model.previewSize = loadPreviewSize()

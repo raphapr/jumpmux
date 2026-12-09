@@ -12,6 +12,10 @@ agents = true
 worktrees = true
 sessions = true
 
+[columns]
+agents = ["number", "project", "branch", "git", "pr", "where", "status", "time", "title"]
+worktrees = ["number", "project", "worktree", "git", "pr", "mux", "age", "agent"]
+
 [sessions]
 exclude = []
 discovery_command = ["ghq", "list", "-p"]
@@ -29,6 +33,9 @@ name_command = ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--
 - `default_scope` accepts `all` or `session`.
 - `nerdfont` accepts `true` or `false` and defaults to `true`.
 - `[preview]` controls the preview panel independently for `agents`, `worktrees`, and `sessions`. Each defaults to `true`.
+- `[columns]` sets which columns the Agents and Worktrees tables show, in display order. The values above are the defaults. A column left out is hidden and gives its width to the other columns; a repeated column is ignored, and an empty list uses the defaults. An unknown name is an error. Hiding `number` keeps the `1`–`9` jump keys. `title` and `agent` take the width left over wherever they are placed; without them, the spare width stays at the end of the row. The Sessions table is fixed.
+  - Agents: `number`, `project`, `branch`, `git`, `pr`, `where`, `status`, `time`, `title`.
+  - Worktrees: `number`, `project`, `worktree`, `git`, `pr`, `mux`, `age`, `agent`.
 - `sessions.exclude` accepts regular expressions. Use `^name$` for an exact match.
 - `sessions.discovery_command` runs the first array value as an executable and passes the rest as arguments. The command must print one absolute, existing directory per line. jumpmux expands a leading `~` in the executable path and runs the command without a shell. If the command fails, configured and live sessions still load and the error appears in the footer.
 - Each `sessions.entries` item needs a unique name and an existing path. Paths support environment variables and a leading `~`. Unknown session keys cause an error.

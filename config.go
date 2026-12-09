@@ -20,6 +20,13 @@ type jumpmuxConfig struct {
 	hasNerdFont      bool
 	agentCommand     []string
 	agentNameCommand []string
+	columns          [tabCount][]string
+}
+
+// defaultColumns lists each table's columns in display order; Sessions has a fixed layout.
+var defaultColumns = [tabCount][]string{
+	tabAgents:    {"number", "project", "branch", "git", "pr", "where", "status", "time", "title"},
+	tabWorktrees: {"number", "project", "worktree", "git", "pr", "mux", "age", "agent"},
 }
 
 type configFile struct {
@@ -29,6 +36,12 @@ type configFile struct {
 	Preview      *previewConfig `toml:"preview"`
 	Sessions     any            `toml:"sessions"`
 	Agent        *agentConfig   `toml:"agent"`
+	Columns      *columnsConfig `toml:"columns"`
+}
+
+type columnsConfig struct {
+	Agents    *[]string `toml:"agents"`
+	Worktrees *[]string `toml:"worktrees"`
 }
 
 type agentConfig struct {
@@ -47,6 +60,7 @@ func loadConfig() (jumpmuxConfig, error) {
 		preview:          [tabCount]bool{true, true, true},
 		agentCommand:     defaultAgentCommand,
 		agentNameCommand: defaultAgentNameCommand,
+		columns:          defaultColumns,
 	}
 	path, err := configPath()
 	if err != nil {
@@ -87,7 +101,7 @@ func loadConfig() (jumpmuxConfig, error) {
 			if len(key) == 0 {
 				continue
 			}
-			if key[0] == "agent" || key[0] == "agents" || key[0] == "preview" {
+			if key[0] == "agent" || key[0] == "agents" || key[0] == "preview" || key[0] == "columns" {
 				return config, fmt.Errorf("%s: %s uses unsupported %q", path, key[0], key[len(key)-1])
 			}
 			return config, fmt.Errorf("%s: uses unsupported %q", path, key[0])
@@ -116,6 +130,22 @@ func loadConfig() (jumpmuxConfig, error) {
 			}
 		}
 	}
+	if file.Columns != nil {
+		for _, setting := range []struct {
+			key   string
+			tab   int
+			names *[]string
+		}{{"agents", tabAgents, file.Columns.Agents}, {"worktrees", tabWorktrees, file.Columns.Worktrees}} {
+			if setting.names == nil {
+				continue
+			}
+			columns, err := parseColumns(*setting.names, defaultColumns[setting.tab])
+			if err != nil {
+				return config, fmt.Errorf("%s: columns.%s: %w", path, setting.key, err)
+			}
+			config.columns[setting.tab] = columns
+		}
+	}
 	if file.Agent != nil {
 		for _, setting := range []struct {
 			key          string
@@ -135,6 +165,24 @@ func loadConfig() (jumpmuxConfig, error) {
 		}
 	}
 	return config, nil
+}
+
+// parseColumns keeps the configured order, ignores repeats, and treats an empty
+// list as the defaults, so a table never renders without columns.
+func parseColumns(names, valid []string) ([]string, error) {
+	var columns []string
+	for _, name := range names {
+		if !slices.Contains(valid, name) {
+			return nil, fmt.Errorf("unknown column %q; use %s", name, strings.Join(valid, ", "))
+		}
+		if !slices.Contains(columns, name) {
+			columns = append(columns, name)
+		}
+	}
+	if len(columns) == 0 {
+		return valid, nil
+	}
+	return columns, nil
 }
 
 // configPath follows XDG on every OS, including macOS, where os.UserConfigDir

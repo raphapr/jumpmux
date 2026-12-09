@@ -154,3 +154,44 @@ func TestConfigDecodeErrorsNameTheFailingLine(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnsConfig(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, err := configPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(data string) {
+		t.Helper()
+		if err := atomicWrite(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("[columns]\nagents = [\"status\", \"title\", \"where\", \"title\"]\nworktrees = []\n")
+	config, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(config.columns[tabAgents], ","); got != "status,title,where" {
+		t.Fatalf("agent columns = %q", got)
+	}
+	if got := strings.Join(config.columns[tabWorktrees], ","); got != strings.Join(defaultColumns[tabWorktrees], ",") {
+		t.Fatalf("empty worktree columns = %q, want defaults", got)
+	}
+	if model := newDashboardForLaunch("/repo", ""); strings.Join(model.columnOrder[tabAgents], ",") != "status,title,where" {
+		t.Fatalf("dashboard columns = %q", model.columnOrder[tabAgents])
+	}
+
+	for data, want := range map[string]string{
+		"[columns]\nagents = [\"mux\"]\n":      `columns.agents: unknown column "mux"; use number, project, branch`,
+		"[columns]\nworktrees = [\"where\"]\n": `columns.worktrees: unknown column "where"; use number, project, worktree`,
+		"[columns]\nsessions = [\"name\"]\n":   `columns uses unsupported "sessions"`,
+		"[columns]\nagents = \"title\"\n":      "columns",
+	} {
+		write(data)
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q error = %v, want %q", data, err, want)
+		}
+	}
+}

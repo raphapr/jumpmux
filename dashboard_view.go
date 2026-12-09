@@ -241,8 +241,8 @@ func (m dashboardModel) renderTable(width int) string {
 }
 
 type tableColumns struct {
-	project, worktree, where, git, pr, status, elapsed, tail int
-	name, path, agents, windows, last                        int
+	number, project, worktree, where, git, pr, status, elapsed, tail int
+	name, path, agents, windows, last                                int
 }
 
 func (m dashboardModel) columns(width int, rows []item) tableColumns {
@@ -277,7 +277,7 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 	if width < max(60, minimumFullWidth) {
 		worktree = min(worktree, 12)
 		git = min(git, 12)
-		return tableColumns{worktree: worktree, git: git, status: 4, tail: max(1, width-4-worktree-git-4)}
+		return m.hideColumns(tableColumns{number: 2, worktree: worktree, git: git, status: 4, tail: max(1, width-4-worktree-git-4)})
 	}
 	reserve := 4 + pr + 4 + 5 + 8
 	budget := max(22, width-reserve)
@@ -292,14 +292,55 @@ func (m dashboardModel) columns(width int, rows []item) tableColumns {
 		}
 	}
 	fixed := 4 + project + worktree + git + pr + 4 + 5
-	return tableColumns{project: project, worktree: worktree, git: git, pr: pr, status: 4, elapsed: 5, tail: max(1, width-fixed)}
+	return m.hideColumns(tableColumns{number: 2, project: project, worktree: worktree, git: git, pr: pr, status: 4, elapsed: 5, tail: max(1, width-fixed)})
+}
+
+// columnWidth points at the width of a configurable column of the current tab.
+func (c *tableColumns) columnWidth(name string) *int {
+	switch name {
+	case "number":
+		return &c.number
+	case "project":
+		return &c.project
+	case "branch", "worktree":
+		return &c.worktree
+	case "git":
+		return &c.git
+	case "pr":
+		return &c.pr
+	case "where":
+		return &c.where
+	case "status", "mux":
+		return &c.status
+	case "time", "age":
+		return &c.elapsed
+	}
+	return &c.tail
+}
+
+// hideColumns gives the width of columns left out of the configuration to the
+// filling column, Title or Agent; without it, the room stays at the row's end.
+func (m dashboardModel) hideColumns(c tableColumns) tableColumns {
+	fill := defaultColumns[m.tab][len(defaultColumns[m.tab])-1]
+	freed := 0
+	for _, name := range defaultColumns[m.tab] {
+		if name != fill && !slices.Contains(m.columnOrder[m.tab], name) {
+			width := c.columnWidth(name)
+			freed, *width = freed+*width, 0
+		}
+	}
+	c.tail += freed
+	if !slices.Contains(m.columnOrder[m.tab], fill) {
+		c.tail = 0
+	}
+	return c
 }
 
 // agentColumns keeps the title at a third of the row: name columns shrink
 // first, then whole columns go, least identifying first. Where always stays.
 func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 	minTitle := max(20, width/3)
-	c := tableColumns{project: 8, worktree: 7, where: 6, git: 5, pr: 4, status: 7, elapsed: 10}
+	c := tableColumns{number: 2, project: 8, worktree: 7, where: 6, git: 5, pr: 4, status: 7, elapsed: 10}
 	for _, item := range rows {
 		gitItem := m.gitItem(item)
 		c.project = max(c.project, ansi.StringWidth(agentProject(item))+1)
@@ -310,6 +351,15 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 	}
 	c.project, c.worktree, c.where = min(c.project, 16), min(c.worktree, 20), min(c.where, 16)
 	c.git, c.pr = min(c.git, 30), min(c.pr, 20)+1
+	// Hidden columns take no room, so nothing visible is dropped for them.
+	for _, name := range defaultColumns[tabAgents] {
+		if !slices.Contains(m.columnOrder[tabAgents], name) {
+			*c.columnWidth(name) = 0
+		}
+	}
+	if !slices.Contains(m.columnOrder[tabAgents], "title") {
+		minTitle = 0
+	}
 	natural := c
 	for _, dropped := range []*int{nil, &natural.git, &natural.pr, &natural.worktree, &natural.elapsed, &natural.project} {
 		if dropped != nil {
@@ -317,7 +367,7 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 		}
 		c = natural
 		title := func() int {
-			return width - 4 - c.status - c.project - c.worktree - c.where - c.git - c.pr - c.elapsed
+			return width - 2 - c.number - c.status - c.project - c.worktree - c.where - c.git - c.pr - c.elapsed
 		}
 	shrink:
 		for title() < minTitle {
@@ -339,6 +389,9 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 			break
 		}
 	}
+	if minTitle == 0 {
+		c.tail = 0
+	}
 	return c
 }
 
@@ -352,10 +405,10 @@ func (m dashboardModel) tableHeader(width int, c tableColumns) string {
 		cells = append(cells, cell("Win", c.windows), cell("Last", c.last))
 		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
 	}
-	if m.tab == tabAgents {
-		cells = append(cells, cell("#", 2), cell("Project", c.project), cell("Branch", c.worktree), cell("Git", c.git), cell("PR", c.pr), cell("Where", c.where), cell("Status", c.status), cell("Time", c.elapsed), cell("Title", c.tail))
-	} else {
-		cells = append(cells, cell("#", 2), cell("Project", c.project), cell("Worktree", c.worktree), cell("Git", c.git), cell("PR", c.pr), cell("Mux", c.status), cell("Age", c.elapsed), cell("Agent", c.tail))
+	for _, name := range m.columnOrder[m.tab] {
+		if size := *c.columnWidth(name); size > 0 {
+			cells = append(cells, cell(columnHeaders[name], size))
+		}
 	}
 	return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
 }
@@ -397,32 +450,62 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 	if number := m.jumpNumber(item, index); number > 0 {
 		jumpKey = strconv.Itoa(number)
 	}
-	line += renderCell(keycapStyle, jumpKey, 2, background)
-	if m.tab == tabAgents {
-		line += renderCell(textStyle, fitCell(agentProject(item), c.project), c.project, background)
-		line += dashCell(textStyle, fitCell(agentBranch(gitItem), c.worktree), c.worktree, background)
-		if c.git > 0 {
-			line += compactGitStatusCell(gitItem, c.git, m.now, background)
+	for _, name := range m.columnOrder[m.tab] {
+		size := *c.columnWidth(name)
+		if size == 0 {
+			continue
 		}
-		if c.pr > 0 {
-			line += compactPRCell(gitItem, c.pr, m.now, background)
+		switch name {
+		case "number":
+			line += renderCell(keycapStyle, jumpKey, size, background)
+		case "git":
+			if m.tab == tabAgents {
+				line += compactGitStatusCell(gitItem, size, m.now, background)
+			} else {
+				line += gitStatusCell(gitItem, size, m.now, background)
+			}
+		case "pr":
+			if m.tab == tabAgents {
+				line += compactPRCell(gitItem, size, m.now, background)
+			} else {
+				line += prCell(gitItem, size, m.now, background)
+			}
+		case "project":
+			if m.tab == tabAgents {
+				line += renderCell(textStyle, fitCell(agentProject(item), size), size, background)
+			} else {
+				line += renderCell(worktreeStyle, projectName(item.cwd), size, background)
+			}
+		case "branch":
+			line += dashCell(textStyle, fitCell(agentBranch(gitItem), size), size, background)
+		case "where":
+			line += dashCell(infoStyle, fitWhere(m.agentWhere(item), size-1), size, background)
+		case "status":
+			line += statusCell(item, size, m.now, background)
+		case "time":
+			line += elapsedCell(item.updated, size, m.now, background)
+		case "title":
+			line += renderCell(worktreeStyle, fitCell(item.title, size), size, background)
+		case "worktree":
+			line += renderCell(worktreeStyle, m.displayWorktree(item), size, background)
+		case "mux":
+			line += muxCell(item, size, background)
+		case "age":
+			age := "-"
+			if !item.updated.IsZero() {
+				age = relativeAge(item.updated)
+			}
+			line += renderCell(mutedStyle, age, size, background)
+		case "agent":
+			line += agentSummaryCell(item, size, m.now, background, m.agentsLoaded, m.agentErr)
 		}
-		line += dashCell(infoStyle, fitWhere(m.agentWhere(item), c.where-1), c.where, background)
-		line += statusCell(item, c.status, m.now, background)
-		if c.elapsed > 0 {
-			line += elapsedCell(item.updated, c.elapsed, m.now, background)
-		}
-		line += renderCell(worktreeStyle, fitCell(item.title, c.tail), c.tail, background)
-	} else {
-		line += renderCell(worktreeStyle, projectName(item.cwd), c.project, background) + renderCell(worktreeStyle, m.displayWorktree(item), c.worktree, background)
-		line += gitStatusCell(gitItem, c.git, m.now, background) + prCell(gitItem, c.pr, m.now, background)
-		age := "-"
-		if !item.updated.IsZero() {
-			age = relativeAge(item.updated)
-		}
-		line += muxCell(item, c.status, background) + renderCell(mutedStyle, age, c.elapsed, background) + agentSummaryCell(item, c.tail, m.now, background, m.agentsLoaded, m.agentErr)
 	}
 	return padANSIBackground(line, width, background)
+}
+
+var columnHeaders = map[string]string{
+	"number": "#", "project": "Project", "branch": "Branch", "worktree": "Worktree", "git": "Git", "pr": "PR",
+	"where": "Where", "status": "Status", "time": "Time", "title": "Title", "mux": "Mux", "age": "Age", "agent": "Agent",
 }
 
 // sessionAgents lists the agents running in a live tmux session, in attention order.

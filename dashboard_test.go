@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -1764,5 +1765,56 @@ func TestSessionsTabSkipsWorktreeRefreshes(t *testing.T) {
 		if !model.worktreesInFlight {
 			t.Fatalf("tab %d did not refresh worktrees", tab)
 		}
+	}
+}
+
+func TestConfiguredColumnsSetOrderAndVisibility(t *testing.T) {
+	t.Setenv("HOME", "/home/tester")
+	agent := item{kind: "session", target: "%1", cwd: "/src/labs", title: "fix the flaky test", status: "done", muxSessionID: "$1", muxSessionName: "labs", muxWindowIndex: "4"}
+	model := newDashboard("/repo")
+	model.agents = []item{agent}
+	model.agentGit[agent.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN"}
+	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", gitLoaded: true, prNumber: 9, prState: "OPEN"}}
+
+	render := func(tab int, order []string, width int) (string, string) {
+		t.Helper()
+		model.tab, model.columnOrder[tab] = tab, order
+		columns := model.columns(width, model.rows())
+		header := ansi.Strip(model.tableHeader(width, columns))
+		row := ansi.Strip(model.tableRow(model.rows()[0], 0, width, columns))
+		if got := ansi.StringWidth(row); got != width {
+			t.Fatalf("%v row width = %d, want %d: %q", order, got, width, row)
+		}
+		return strings.TrimRight(header, " "), strings.TrimRight(row, " ")
+	}
+
+	// Columns follow the configured order; the title still fills the row.
+	header, row := render(tabAgents, []string{"title", "where", "status"}, 100)
+	if !regexp.MustCompile(`^  Title +Where +Status$`).MatchString(header) || !strings.HasPrefix(row, "> fix the flaky test") || !strings.Contains(row, "labs:4") {
+		t.Fatalf("custom agent columns:\n%q\n%q", header, row)
+	}
+	for _, hidden := range []string{"Project", "Branch", "Git", "PR", "Time", "#"} {
+		if strings.Contains(header, hidden) {
+			t.Errorf("hidden column %q rendered: %q", hidden, header)
+		}
+	}
+	// Without the filling column, the free room stays at the end of the row.
+	if header, row = render(tabAgents, []string{"number", "project", "status"}, 100); !regexp.MustCompile(`^  # Project +Status$`).MatchString(header) || strings.Contains(row, "flaky") {
+		t.Fatalf("agent columns without title:\n%q\n%q", header, row)
+	}
+	// Hidden columns take no room: at 55 columns the defaults drop Branch, but
+	// without the number, Git, PR, and Time columns it fits.
+	if header, _ = render(tabAgents, defaultColumns[tabAgents], 55); strings.Contains(header, "Branch") {
+		t.Fatalf("default columns kept Branch at 55: %q", header)
+	}
+	if header, _ = render(tabAgents, []string{"project", "branch", "where", "status", "title"}, 55); !strings.Contains(header, "Branch") {
+		t.Fatalf("hidden columns still took room: %q", header)
+	}
+
+	if header, row = render(tabWorktrees, []string{"worktree", "pr", "agent"}, 100); !regexp.MustCompile(`^  Worktree +PR +Agent$`).MatchString(header) || !strings.Contains(row, "#9") {
+		t.Fatalf("custom worktree columns:\n%q\n%q", header, row)
+	}
+	if header, _ = render(tabWorktrees, defaultColumns[tabWorktrees], 100); !regexp.MustCompile(`^  # Project +Worktree +Git +PR +Mux +Age +Agent$`).MatchString(header) {
+		t.Fatalf("default worktree columns: %q", header)
 	}
 }
