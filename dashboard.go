@@ -149,10 +149,16 @@ type dashboardModel struct {
 	mergedSkips   []string
 	mergedRequest uint64
 
-	// cloneCancel stops the clone in flight; cloneQuit quits once it stopped.
-	cloneCancel  context.CancelFunc
-	cloneRequest uint64
-	cloneQuit    bool
+	// cloneCancel stops the clone in flight. cloneStopping waits for it to
+	// remove its partial directory; cloneQuit then quits.
+	cloneCancel   context.CancelFunc
+	cloneRequest  uint64
+	cloneStarted  time.Time
+	cloneStopping bool
+	cloneQuit     bool
+	// remote reports the GitHub repository list apart from sessionsErr, so a
+	// gh failure never hides the Sessions search.
+	remote remoteStatus
 }
 
 type dashboardData struct {
@@ -168,6 +174,7 @@ type sessionDataMsg struct {
 	generation uint64
 	sessions   []item
 	err        error
+	remote     remoteStatus
 }
 
 type dashboardAction uint8
@@ -467,7 +474,7 @@ func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
 		}
 	}
 	if m.tab == tabSessions {
-		entries := []actionMenuEntry{{menuOpen, "Open", "O", "Open"}}
+		entries := []actionMenuEntry{{menuOpen, m.openVerb(), "O", m.openVerb()}}
 		if selected.muxSessionID != "" {
 			entries = append(entries, actionMenuEntry{menuRemove, "Remove session", "ctrl+r", "Remove"})
 		}
@@ -996,16 +1003,13 @@ func refreshAgentGit(agents []item) tea.Cmd {
 func refreshSessions(generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		sessions, err := listSessions(false)
+		var status remoteStatus
 		if sessions != nil {
-			remote, remoteErr := remoteSessions(sessions)
+			var remote []item
+			remote, status = remoteSessions(sessions)
 			sessions = append(sessions, remote...)
-			if err == nil {
-				err = remoteErr
-			} else if remoteErr != nil {
-				err = fmt.Errorf("%v; %v", err, remoteErr)
-			}
 		}
-		return sessionDataMsg{generation: generation, sessions: sessions, err: err}
+		return sessionDataMsg{generation: generation, sessions: sessions, err: err, remote: status}
 	}
 }
 
@@ -1488,7 +1492,8 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(commands...)
 	case clockMsg:
-		if m.refreshPaused() {
+		// A clone keeps the clock running so its elapsed time moves.
+		if m.refreshPaused() && m.action != actionCloning {
 			return m, nextClockAfter(time.Second)
 		}
 		m.now = time.Time(msg)
@@ -1513,7 +1518,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionsInFlight = false
 			return m, nil
 		}
-		m.sessionsInFlight, m.sessionsLoaded, m.sessionsErr = false, true, msg.err
+		m.sessionsInFlight, m.sessionsLoaded, m.sessionsErr, m.remote = false, true, msg.err, msg.remote
 		if msg.err == nil {
 			m.lastRefresh[tabSessions] = m.now
 		}
@@ -1522,7 +1527,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		before, hadBefore := m.selected()
-		target, index := m.selectedTarget(), m.index
+		target, index, restoring := m.selectedTarget(), m.index, m.restoreSessionSelection
 		if m.restoreSessionSelection {
 			target = m.sessionSelectionAfterRemove
 			m.restoreSessionSelection, m.sessionSelectionAfterRemove = false, ""
@@ -1531,6 +1536,11 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.restoreSelection(target)
 		if selected, ok := m.selected(); hadBefore && target != "" && (!ok || selected.target != target) {
 			m.index = min(index, max(0, len(m.rows())-1))
+		}
+		// A search whose cursor is still on the best match stays on it when new
+		// results, such as remote repositories, land above the old first row.
+		if m.query != "" && index == 0 && !restoring {
+			m.index = 0
 		}
 		after, hasAfter := m.selected()
 		if hasAfter && after.kind == "tmux-session" && !m.diff && !m.refreshPaused() {
@@ -1848,6 +1858,16 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.request != m.cloneRequest || m.action != actionCloning {
 			return m, nil
+		}
+		m.now = time.Now()
+		if m.cloneStopping {
+			m.action, m.cloneStopping = actionNone, false
+			m.setNotice("Clone cancelled")
+			if msg.err == nil {
+				m.setNotice("Clone finished before it could stop")
+			}
+			cmd := m.resumeRefreshes()
+			return m, cmd
 		}
 		if msg.err != nil {
 			m.action, m.err = actionNone, msg.err
@@ -2207,6 +2227,11 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filterInputs[m.tab], command = m.filterInputs[m.tab].Update(msg)
 			return m, command
 		case "esc":
+			// The first Esc dismisses an action error, as outside the search.
+			if m.err != nil {
+				m.err = nil
+				return m, nil
+			}
 			m.filter, m.query, m.index = false, "", 0
 			m.filterInputs[m.tab].SetValue("")
 			m.filterInputs[m.tab].Blur()
@@ -2522,12 +2547,10 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case actionCloning:
-		if key == "esc" {
+		// The clone ends with cloneDoneMsg once its partial directory is gone.
+		if key == "esc" && !m.cloneStopping {
 			m.cloneCancel()
-			m.action = actionNone
-			m.setNotice("Clone cancelled")
-			cmd := m.resumeRefreshes()
-			return m, cmd
+			m.cloneStopping = true
 		}
 		return m, nil
 	case actionAgentPrompt, actionAgentBranch:
@@ -2850,7 +2873,7 @@ func helpSections() []helpSection {
 			{"Esc", "Clear the search"},
 			{"Ctrl+j/k", "Move down / up (or Ctrl+n/p)"},
 			{"Home/End", "First / last session"},
-			{"O", "Open the selected session"},
+			{"O", "Open the selected session, or clone a remote one"},
 			{"P", "Switch to the previous session"},
 			{"Ctrl+r", "Kill the session (asks first)"},
 			{"Ctrl+f", "Cycle the source filter"},
@@ -3076,7 +3099,9 @@ func (m dashboardModel) startClone() (tea.Model, tea.Cmd) {
 	ctx, cancel := context.WithTimeout(context.Background(), cloneTimeout)
 	m.cloneRequest++
 	request := m.cloneRequest
-	m.action, m.cloneCancel, m.err = actionCloning, cancel, nil
+	m.action, m.cloneCancel, m.cloneStopping, m.err = actionCloning, cancel, false, nil
+	m.now = time.Now()
+	m.cloneStarted = m.now
 	return m, func() tea.Msg {
 		defer cancel()
 		ref, err := repositoryFromClonePath(target.cwd)

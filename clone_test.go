@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,7 +182,8 @@ func resetRemoteRepositories(t *testing.T) {
 // and their repositories; ORG_LIST and ORG_FAIL change the answers per test.
 func fakeGHAccount(t *testing.T) {
 	t.Helper()
-	writeFakeGH(t, `case "$1 $2" in
+	writeFakeGH(t, `[ -n "$GH_LOG" ] && echo "$*" >>"$GH_LOG"
+case "$1 $2" in
 "api user") echo raphapr ;;
 "org list") printf '%s\n' $ORG_LIST ;;
 "repo list")
@@ -196,46 +198,94 @@ func TestRemoteRepositoriesFollowTheGHAccount(t *testing.T) {
 	fakeGHAccount(t)
 	t.Setenv("ORG_LIST", "loadsmart")
 	refreshRemoteRepositories()
-	names, err := remoteRepositoryNames()
-	if err != nil || strings.Join(names, ",") != "github.com/loadsmart/api,github.com/loadsmart/web,github.com/raphapr/api,github.com/raphapr/web" {
-		t.Fatalf("names = %q, %v", names, err)
-	}
-	// A fresh list starts no refresh, and the file is private.
-	if remoteRepositories.refreshing {
-		t.Fatal("fresh list started a refresh")
+	names, status := remoteRepositoryNames()
+	if status.err != nil || status.fetching || strings.Join(names, ",") != "github.com/loadsmart/api,github.com/loadsmart/web,github.com/raphapr/api,github.com/raphapr/web" {
+		t.Fatalf("names = %q, %+v", names, status)
 	}
 	path, _ := remoteRepositoriesPath()
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("cache file = %v, %v", info, err)
 	}
 
-	// A failed owner keeps its last list, reports gh's error, and waits before retrying.
-	t.Setenv("ORG_FAIL", "loadsmart")
+	// Only stale owners are listed again; a failure keeps the last list, saves
+	// the owners that did list, and waits before retrying.
+	t.Setenv("ORG_LIST", "loadsmart labs")
+	t.Setenv("ORG_FAIL", "labs")
+	log := filepath.Join(t.TempDir(), "gh.log")
+	t.Setenv("GH_LOG", log)
+	fakeGHAccount(t)
+	remoteRepositories.Lock()
+	remoteRepositories.cache.Updated = time.Time{}
+	remoteRepositories.Unlock()
 	refreshRemoteRepositories()
-	names, err = remoteRepositoryNames()
-	if err == nil || !strings.Contains(err.Error(), "list loadsmart repositories: HTTP 403: SSO required") || len(names) != 4 {
-		t.Fatalf("after failure = %q, %v", names, err)
+	names, status = remoteRepositoryNames()
+	if status.err == nil || !strings.Contains(status.err.Error(), "list labs repositories: HTTP 403: SSO required") || len(names) != 4 || status.fetching {
+		t.Fatalf("after failure = %q, %+v", names, status)
 	}
-	if remoteRepositories.refreshing {
-		t.Fatal("failed listing retried at once")
+	if calls, _ := os.ReadFile(log); strings.Count(string(calls), "repo list") != 1 {
+		t.Fatalf("fresh owners were listed again: %q", calls)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "loadsmart/web") {
+		t.Fatalf("saved cache = %q, %v", data, err)
+	}
+
+	// An owner that was never listed, as after a fetch cut short, is stale
+	// even when the account list is fresh.
+	remoteRepositories.Lock()
+	delete(remoteRepositories.cache.Owners, "loadsmart")
+	remoteRepositories.retryAfter = time.Time{}
+	remoteRepositories.Unlock()
+	if _, status := remoteRepositoryNames(); !status.fetching {
+		t.Fatal("a missing owner started no refresh")
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, status := remoteRepositoryNames(); !status.fetching {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("refresh never finished")
+		}
 	}
 
 	// Leaving an organization drops its repositories.
 	t.Setenv("ORG_FAIL", "")
 	t.Setenv("ORG_LIST", "")
 	refreshRemoteRepositories()
-	if names, err = remoteRepositoryNames(); err != nil || strings.Join(names, ",") != "github.com/raphapr/api,github.com/raphapr/web" {
-		t.Fatalf("after leaving = %q, %v", names, err)
+	if names, status = remoteRepositoryNames(); status.err != nil || strings.Join(names, ",") != "github.com/raphapr/api,github.com/raphapr/web" {
+		t.Fatalf("after leaving = %q, %+v", names, status)
 	}
 
-	// A new process reads nothing stale, and the first listing lands in the background.
+	// A cache file without the account list is refetched.
 	resetRemoteRepositories(t)
-	if names, _ := remoteRepositoryNames(); len(names) != 0 {
-		t.Fatalf("names before the first listing = %q", names)
+	cachePath, _ := remoteRepositoriesPath()
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"updated":"` + time.Now().Format(time.RFC3339) + `","owners":{"raphapr":{"updated":"` + time.Now().Format(time.RFC3339) + `","repositories":["github.com/raphapr/api"]}}}`
+	if err := os.WriteFile(cachePath, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if names, status := remoteRepositoryNames(); len(names) != 1 || !status.fetching {
+		t.Fatalf("old cache = %q, %+v", names, status)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, status := remoteRepositoryNames(); !status.fetching {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("refresh never finished")
+		}
+	}
+
+	// The first listing runs in the background and says so.
+	resetRemoteRepositories(t)
+	if names, status := remoteRepositoryNames(); len(names) != 0 || !status.fetching {
+		t.Fatalf("before the first listing = %q, %+v", names, status)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if names, _ := remoteRepositoryNames(); len(names) == 2 {
+		if names, status := remoteRepositoryNames(); len(names) == 2 && !status.fetching {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -253,17 +303,22 @@ func TestRemoteSessionsSkipClonedExcludedAndKnownPaths(t *testing.T) {
 	state := &remoteRepositories
 	state.Lock()
 	state.loaded = true
-	state.cache = remoteRepositoryCache{Updated: time.Now(), Owners: map[string][]string{"loadsmart": {
-		"github.com/loadsmart/api", "github.com/loadsmart/cloned", "github.com/loadsmart/legacy", "github.com/loadsmart/known", "github.com/loadsmart/.github",
-	}, "recruiting": {"github.com/recruiting/challenge"}, "team": {"ghe.example.com/team/tool"}}}
+	list := func(names ...string) remoteOwnerList {
+		return remoteOwnerList{Updated: time.Now(), Repositories: names}
+	}
+	state.cache = remoteRepositoryCache{Updated: time.Now(), Accounts: []string{"loadsmart", "recruiting", "team"}, Owners: map[string]remoteOwnerList{
+		"loadsmart":  list("github.com/loadsmart/api", "github.com/loadsmart/cloned", "github.com/loadsmart/legacy", "github.com/loadsmart/known", "github.com/loadsmart/.github"),
+		"recruiting": list("github.com/recruiting/challenge"),
+		"team":       list("ghe.example.com/team/tool"),
+	}}
 	state.Unlock()
 	if err := os.MkdirAll(filepath.Join(root, "github.com", "loadsmart", "cloned"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	existing := []item{{kind: "tmux-session", target: "known", cwd: filepath.Join(root, "github.com", "loadsmart", "known")}}
-	rows, err := remoteSessions(existing)
-	if err != nil {
-		t.Fatal(err)
+	rows, status := remoteSessions(existing)
+	if status.err != nil || status.fetching {
+		t.Fatalf("status = %+v", status)
 	}
 	var got []string
 	for _, row := range rows {
@@ -347,13 +402,28 @@ func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
 		t.Fatalf("cloning footer = %q", footer)
 	}
 
-	// Esc stops the clone, and its late result is ignored.
-	updated, _ = cloning.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
-	stopped := updated.(dashboardModel)
-	if stopped.action != actionNone || stopped.notice != "Clone cancelled" {
-		t.Fatalf("Esc = action %d, notice %q", stopped.action, stopped.notice)
+	// The clock keeps running while cloning, so the elapsed time moves.
+	updated, _ = cloning.Update(clockMsg(cloning.cloneStarted.Add(83 * time.Second)))
+	if footer := ansi.Strip(updated.(dashboardModel).renderFooter(100)); !strings.Contains(footer, "Cloning loadsmart/api-gateway… 1:23") {
+		t.Fatalf("elapsed footer = %q", footer)
 	}
-	updated, command = stopped.Update(cloneDoneMsg{request: cloning.cloneRequest, err: errors.New("stopped")})
+	if footer := ansi.Strip(cloning.renderFooter(30)); ansi.StringWidth(footer) != 30 || !strings.Contains(footer, "Esc Cancel") {
+		t.Fatalf("narrow cloning footer = %q", footer)
+	}
+
+	// Esc waits for the clone to remove its partial directory, then resumes.
+	updated, _ = cloning.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	stopping := updated.(dashboardModel)
+	if stopping.action != actionCloning || !stopping.cloneStopping || !strings.Contains(ansi.Strip(stopping.renderFooter(100)), "Stopping the clone…") {
+		t.Fatalf("Esc = action %d, stopping %t", stopping.action, stopping.cloneStopping)
+	}
+	updated, _ = stopping.Update(cloneDoneMsg{request: stopping.cloneRequest, err: errors.New("stopped")})
+	stopped := updated.(dashboardModel)
+	if stopped.action != actionNone || stopped.err != nil || stopped.notice != "Clone cancelled" || !stopped.now.Before(stopped.noticeUntil) {
+		t.Fatalf("stopped = action %d, err %v, notice %q", stopped.action, stopped.err, stopped.notice)
+	}
+	// A result that arrives after the clone ended is ignored.
+	updated, command = stopped.Update(cloneDoneMsg{request: stopping.cloneRequest, err: errors.New("late")})
 	if next := updated.(dashboardModel); next.err != nil || command != nil {
 		t.Fatalf("late result applied: %v", next.err)
 	}
@@ -365,8 +435,15 @@ func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
 		t.Fatal("a replaced clone's result ended the current clone")
 	}
 	updated, _ = cloning.Update(cloneDoneMsg{request: cloning.cloneRequest, err: errors.New("clone loadsmart/api-gateway: denied")})
-	if next := updated.(dashboardModel); next.action != actionNone || next.err == nil {
-		t.Fatalf("failed clone = action %d, err %v", next.action, next.err)
+	failed := updated.(dashboardModel)
+	if failed.action != actionNone || failed.err == nil {
+		t.Fatalf("failed clone = action %d, err %v", failed.action, failed.err)
+	}
+	// In search mode, the first Esc dismisses the error and keeps the search.
+	failed.filter = true
+	updated, _ = failed.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if next := updated.(dashboardModel); next.err != nil || next.query != "api" || !next.filter {
+		t.Fatalf("Esc after failure = err %v, query %q, filter %t", next.err, next.query, next.filter)
 	}
 
 	// Ctrl+C waits for the clone to stop, then quits.
@@ -380,5 +457,83 @@ func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
 		t.Fatal("no quit after the clone stopped")
 	} else if _, ok := command().(tea.QuitMsg); !ok {
 		t.Fatal("clone result did not quit")
+	}
+}
+
+func TestRemoteStatusShowsOnlyWhileSearching(t *testing.T) {
+	local := item{kind: "tmux-session", target: "api", title: "api", cwd: "/src/api", sessionSource: "discovered"}
+	remote := item{kind: "tmux-session", target: "/src/github.com/loadsmart/web", title: "loadsmart/web", cwd: "/src/github.com/loadsmart/web", sessionSource: "remote"}
+	model := newDashboard("/repo")
+	model.width, model.height, model.tab = 100, 24, tabSessions
+	model.sessionGeneration = 1
+	updated, _ := model.Update(sessionDataMsg{generation: 1, sessions: []item{local, remote}, remote: remoteStatus{err: errors.New("read the gh account: gh auth login required")}})
+	model = updated.(dashboardModel)
+
+	// A gh failure is not a sessions error: the tab is not stale and the search box stays.
+	if model.sessionsErr != nil || model.refreshState() == "stale" {
+		t.Fatalf("remote failure became a sessions error: %v, %q", model.sessionsErr, model.refreshState())
+	}
+	model.filter, model.query = true, "zzz"
+	model.filterInputs[tabSessions].SetValue("zzz")
+	view := ansi.Strip(model.View())
+	if !strings.Contains(view, "search: zzz") || !strings.Contains(view, "GitHub repositories unavailable: Read the gh account: gh auth login required") || !strings.Contains(view, "repos unavailable") {
+		t.Fatalf("search with a gh failure:\n%s", view)
+	}
+	for _, line := range strings.Split(view, "\n") {
+		if ansi.StringWidth(line) > 100 {
+			t.Fatalf("line width = %d: %q", ansi.StringWidth(line), line)
+		}
+	}
+	// Without a search, or under a filter that hides remote rows, nothing is said.
+	model.sessionFilter = sessionFilterLive
+	if note := model.remoteNote(); note != "" {
+		t.Fatalf("Live filter note = %q", note)
+	}
+	model.sessionFilter, model.query = sessionFilterAll, ""
+	if note := model.remoteNote(); note != "" || model.refreshState() == "repos unavailable" {
+		t.Fatalf("note without a search = %q", note)
+	}
+	model.query, model.remote = "zzz", remoteStatus{fetching: true}
+	if model.remoteNote() != "Fetching GitHub repositories…" || model.refreshState() != "fetching repos" {
+		t.Fatalf("fetching = %q, %q", model.remoteNote(), model.refreshState())
+	}
+
+	// Enter's label follows the selected row.
+	model.query, model.filter = "", false
+	if footer := ansi.Strip(model.renderFooter(140)); !strings.Contains(footer, "↵ Open") {
+		t.Fatalf("local footer = %q", footer)
+	}
+	model.query = "web"
+	model.index = slices.IndexFunc(model.rows(), func(row item) bool { return row.sessionSource == "remote" })
+	if footer := ansi.Strip(model.renderFooter(140)); !strings.Contains(footer, "↵ Clone") || strings.Contains(footer, "↵ Open") {
+		t.Fatalf("remote footer = %q", footer)
+	}
+	if entries := model.actionMenuEntries(); entries[0].label != "Clone" {
+		t.Fatalf("action menu = %#v", entries)
+	}
+}
+
+func TestSearchCursorStaysOnTheBestMatchWhenRemoteRowsLand(t *testing.T) {
+	loose := item{kind: "tmux-session", target: "ai-connectors", title: "ai-connectors", cwd: "/src/github.com/loadsmart/ai-connectors", sessionSource: "discovered"}
+	other := item{kind: "tmux-session", target: "arachnid-tools", title: "arachnid-tools", cwd: "/src/arachnid-tools", sessionSource: "discovered"}
+	remote := item{kind: "tmux-session", target: "/src/github.com/loadsmart/arachne", title: "loadsmart/arachne", cwd: "/src/github.com/loadsmart/arachne", sessionSource: "remote"}
+	model := newDashboard("/repo")
+	model.tab, model.query, model.sessionGeneration = tabSessions, "arachne", 1
+	model.sessions = []item{loose}
+
+	updated, _ := model.Update(sessionDataMsg{generation: 1, sessions: []item{loose, remote}})
+	model = updated.(dashboardModel)
+	if selected, _ := model.selected(); selected.target != remote.target {
+		t.Fatalf("cursor stayed on %q after a better match landed", selected.target)
+	}
+	// A cursor the user moved off the top keeps following its row.
+	model.sessions, model.query, model.index = []item{loose, other}, "a", 1
+	target := model.selectedTarget()
+	if target == "" {
+		t.Fatal("no second row to select")
+	}
+	updated, _ = model.Update(sessionDataMsg{generation: 1, sessions: []item{loose, other, remote}})
+	if got := updated.(dashboardModel).selectedTarget(); got != target {
+		t.Fatalf("moved cursor jumped from %q to %q", target, got)
 	}
 }

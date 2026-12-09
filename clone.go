@@ -222,11 +222,25 @@ const (
 	remoteListTimeout = time.Minute
 )
 
-// remoteRepositoryCache holds, per owner, the repositories gh listed as
-// host/owner/repo. The owners are the gh account and its organizations.
+// remoteRepositoryCache holds the owners of the gh account, which are the
+// account and its organizations, and per owner the repositories gh listed as
+// host/owner/repo. Each list keeps its own time, so a fetch cut short resumes.
 type remoteRepositoryCache struct {
-	Updated time.Time           `json:"updated"`
-	Owners  map[string][]string `json:"owners"`
+	Updated  time.Time                  `json:"updated"`
+	Accounts []string                   `json:"accounts"`
+	Owners   map[string]remoteOwnerList `json:"owners"`
+}
+
+type remoteOwnerList struct {
+	Updated      time.Time `json:"updated"`
+	Repositories []string  `json:"repositories"`
+}
+
+// remoteStatus tells the dashboard whether the list is being fetched and why
+// the last fetch failed, apart from the sessions error.
+type remoteStatus struct {
+	fetching bool
+	err      error
 }
 
 var remoteRepositories struct {
@@ -259,62 +273,93 @@ func loadRemoteRepositoriesLocked() {
 		}
 	}
 	if state.cache.Owners == nil {
-		state.cache.Owners = map[string][]string{}
+		state.cache.Owners = map[string]remoteOwnerList{}
 	}
 }
 
 // remoteRepositoryNames returns the cached host/owner/repo names at once. A
 // missing or stale list refreshes in the background, so search never waits on GitHub.
-func remoteRepositoryNames() ([]string, error) {
+func remoteRepositoryNames() ([]string, remoteStatus) {
 	state := &remoteRepositories
 	state.Lock()
 	defer state.Unlock()
 	loadRemoteRepositoriesLocked()
 	var names []string
+	// The account list always holds the gh user once fetched; without it the
+	// file predates it or the first fetch never finished.
+	stale := len(state.cache.Accounts) == 0 || time.Since(state.cache.Updated) > remoteListTTL
 	for _, owner := range slices.Sorted(maps.Keys(state.cache.Owners)) {
-		names = append(names, state.cache.Owners[owner]...)
+		names = append(names, state.cache.Owners[owner].Repositories...)
 	}
-	stale := time.Since(state.cache.Updated) > remoteListTTL
+	// An owner never listed, as after a fetch cut short, is stale too.
+	for _, owner := range state.cache.Accounts {
+		list, ok := state.cache.Owners[strings.ToLower(owner)]
+		stale = stale || !ok || time.Since(list.Updated) > remoteListTTL
+	}
 	if stale && !state.refreshing && time.Now().After(state.retryAfter) {
 		state.refreshing = true
 		go refreshRemoteRepositories()
 	}
-	return names, state.err
+	return names, remoteStatus{fetching: state.refreshing, err: state.err}
 }
 
-// refreshRemoteRepositories keeps the last good list of an owner whose listing
-// fails, and waits remoteListRetry before trying again.
+// refreshRemoteRepositories lists only stale owners and saves after each one,
+// so quitting mid-fetch keeps what arrived. A failed owner keeps its last list,
+// and the next try waits remoteListRetry.
 func refreshRemoteRepositories() {
-	owners, err := listRemoteOwners()
-	lists := map[string][]string{}
-	if err == nil {
-		lists, err = listRemoteRepositories(owners)
-	}
 	state := &remoteRepositories
+	owners, err := listRemoteOwners()
 	state.Lock()
 	loadRemoteRepositoriesLocked()
-	if owners != nil {
-		// Drop owners the account no longer belongs to.
+	var stale []string
+	if err == nil {
 		for owner := range state.cache.Owners {
 			if !slices.ContainsFunc(owners, func(candidate string) bool { return strings.EqualFold(candidate, owner) }) {
 				delete(state.cache.Owners, owner)
 			}
 		}
+		state.cache.Updated, state.cache.Accounts = time.Now(), owners
+		for _, owner := range owners {
+			if list, ok := state.cache.Owners[strings.ToLower(owner)]; !ok || time.Since(list.Updated) > remoteListTTL {
+				stale = append(stale, owner)
+			}
+		}
 	}
-	maps.Copy(state.cache.Owners, lists)
-	state.err, state.refreshing = err, false
-	if err != nil {
-		state.retryAfter = time.Now().Add(remoteListRetry)
-	} else {
-		state.cache.Updated = time.Now()
-	}
-	data, marshalErr := json.Marshal(state.cache)
+	saveRemoteRepositoriesLocked()
 	state.Unlock()
+
+	var errs []string
+	if err != nil {
+		errs = append(errs, err.Error())
+	}
+	for _, owner := range stale {
+		names, err := listRemoteRepositories(owner)
+		state.Lock()
+		if err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			state.cache.Owners[strings.ToLower(owner)] = remoteOwnerList{Updated: time.Now(), Repositories: names}
+			saveRemoteRepositoriesLocked()
+		}
+		state.Unlock()
+	}
+
+	state.Lock()
+	state.refreshing, state.err = false, nil
+	if len(errs) > 0 {
+		state.err, state.retryAfter = errors.New(strings.Join(errs, "; ")), time.Now().Add(remoteListRetry)
+	}
+	state.Unlock()
+}
+
+// saveRemoteRepositoriesLocked writes the cache readable only by the user,
+// since it names private repositories.
+func saveRemoteRepositoriesLocked() {
+	data, err := json.Marshal(remoteRepositories.cache)
 	path, pathErr := remoteRepositoriesPath()
-	if marshalErr != nil || pathErr != nil || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+	if err != nil || pathErr != nil || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return
 	}
-	// The list names private repositories, so only the user may read it.
 	_ = atomicWrite(path, data, 0o600)
 }
 
@@ -349,46 +394,36 @@ func listRemoteOwners() ([]string, error) {
 	return append(user, orgs...), nil
 }
 
-func listRemoteRepositories(owners []string) (map[string][]string, error) {
-	lists := make(map[string][]string, len(owners))
-	var errs []string
-	for _, owner := range owners {
-		ctx, cancel := context.WithTimeout(context.Background(), remoteListTimeout)
-		stderr := &cappedBuffer{limit: 4096}
-		command := boundedCommand(ctx, "gh", "repo", "list", owner, "--no-archived", "--limit", strconv.Itoa(remoteListLimit), "--json", "url", "--jq", ".[].url")
-		command.Stderr = stderr
-		output, err := command.Output()
-		cancel()
-		if err != nil {
-			errs = append(errs, commandError("list "+owner+" repositories", stderr.String(), err).Error())
-			continue
-		}
-		var names []string
-		for _, line := range strings.Split(string(output), "\n") {
-			if ref, err := repositoryFromURL(line); err == nil {
-				names = append(names, ref.String())
-			}
-		}
-		if len(names) >= remoteListLimit {
-			errs = append(errs, fmt.Sprintf("%s has over %d repositories; search lists %d", owner, remoteListLimit, remoteListLimit))
-		}
-		lists[strings.ToLower(owner)] = names
+// listRemoteRepositories lists an owner's unarchived repositories, forks
+// included. shortcut: an owner with more than remoteListLimit is cut there.
+func listRemoteRepositories(owner string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), remoteListTimeout)
+	defer cancel()
+	stderr := &cappedBuffer{limit: 4096}
+	command := boundedCommand(ctx, "gh", "repo", "list", owner, "--no-archived", "--limit", strconv.Itoa(remoteListLimit), "--json", "url", "--jq", ".[].url")
+	command.Stderr = stderr
+	output, err := command.Output()
+	if err != nil {
+		return nil, commandError("list "+owner+" repositories", stderr.String(), err)
 	}
-	if len(errs) > 0 {
-		return lists, errors.New(strings.Join(errs, "; "))
+	var names []string
+	for _, line := range strings.Split(string(output), "\n") {
+		if ref, err := repositoryFromURL(line); err == nil {
+			names = append(names, ref.String())
+		}
 	}
-	return lists, nil
+	return names, nil
 }
 
 // remoteSessions turns uncloned repositories of the gh account and its
 // organizations into Sessions rows keyed by clone path. A clone that exists,
 // is already a row, or matches sessions.exclude is left out.
-func remoteSessions(existing []item) ([]item, error) {
+func remoteSessions(existing []item) ([]item, remoteStatus) {
 	config, err := loadSessionsConfig()
 	if err != nil || config == nil || config.cloneRoot == "" {
-		return nil, nil
+		return nil, remoteStatus{}
 	}
-	names, err := remoteRepositoryNames()
+	names, status := remoteRepositoryNames()
 	local := make(map[string]bool, len(existing))
 	for _, session := range existing {
 		local[filepath.Clean(session.cwd)] = true
@@ -409,5 +444,5 @@ func remoteSessions(existing []item) ([]item, error) {
 		local[path] = true
 		rows = append(rows, item{kind: "tmux-session", target: path, title: ref.title(), cwd: path, sessionSource: "remote"})
 	}
-	return rows, err
+	return rows, status
 }

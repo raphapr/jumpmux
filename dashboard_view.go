@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
@@ -83,6 +84,12 @@ func (m dashboardModel) refreshState() string {
 	}
 	if m.fetching {
 		return "fetching"
+	}
+	if m.remoteSearch() && m.remote.fetching {
+		return "fetching repos"
+	}
+	if m.remoteSearch() && m.remote.err != nil {
+		return "repos unavailable"
 	}
 	inFlight := [...]bool{m.agentsInFlight, m.worktreesInFlight, m.sessionsInFlight}[m.tab]
 	loaded := [...]bool{m.agentsLoaded, m.worktreesLoaded, m.sessionsLoaded}[m.tab]
@@ -237,10 +244,32 @@ func (m dashboardModel) renderTable(width int) string {
 		}
 		lines = append(lines, mutedStyle.Render("  "+message))
 	}
+	if note := m.remoteNote(); note != "" && len(lines) < height {
+		lines = append(lines, padANSI(mutedStyle.Render(ansi.Truncate("  "+note, width, "…")), width))
+	}
 	for len(lines) < height {
 		lines = append(lines, strings.Repeat(" ", width))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// remoteSearch reports whether the Sessions search would list uncloned
+// repositories; the Live, Configured, and Discovered filters never do.
+func (m dashboardModel) remoteSearch() bool {
+	return m.tab == tabSessions && m.query != "" && (m.sessionFilter == sessionFilterAll || m.sessionFilter == sessionFilterInactive)
+}
+
+// remoteNote explains missing remote results under a search.
+func (m dashboardModel) remoteNote() string {
+	switch {
+	case !m.remoteSearch():
+		return ""
+	case m.remote.fetching:
+		return "Fetching GitHub repositories…"
+	case m.remote.err != nil:
+		return "GitHub repositories unavailable: " + dashboardErrorText(m.remote.err)
+	}
+	return ""
 }
 
 type tableColumns struct {
@@ -1130,7 +1159,15 @@ func (m dashboardModel) renderFooter(width int) string {
 	case actionAgentNaming:
 		return padANSI("  "+infoStyle.Render("Naming branch…")+"  "+footerCommand("Esc", "Cancel"), width)
 	case actionCloning:
-		return padANSI("  "+infoStyle.Render("Cloning "+safeText(m.actionTarget.title)+"…")+"  "+footerCommand("Esc", "Cancel"), width)
+		if m.cloneStopping {
+			return padANSI("  "+infoStyle.Render("Stopping the clone…"), width)
+		}
+		elapsed := m.now.Sub(m.cloneStarted).Truncate(time.Second)
+		clock := fmt.Sprintf(" %d:%02d", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
+		keys := "  " + footerCommand("Esc", "Cancel")
+		room := width - 2 - ansi.StringWidth("Cloning …"+clock+keys)
+		name := ansi.Truncate(safeText(m.actionTarget.title), max(1, room), "…")
+		return padANSI("  "+infoStyle.Render("Cloning "+name+"…"+clock)+keys, width)
 	}
 	if m.action == actionRemoveMerged {
 		keys, question := footerCommand("Esc", "Cancel"), ""
@@ -1201,7 +1238,7 @@ func (m dashboardModel) renderFooter(width int) string {
 		if m.tab == tabSessions {
 			separator := borderStyle.Render(" │ ")
 			base := []string{footerCommand("Esc", "Clear"), footerCommand("^c", "Quit")}
-			optional := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", "Open")}
+			optional := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb())}
 			if selected, ok := m.selected(); ok && selected.muxSessionID != "" {
 				optional = append(optional, footerCommand("^r", "Remove"))
 			}
@@ -1233,7 +1270,7 @@ func (m dashboardModel) renderFooter(width int) string {
 		if m.sessionSortRecent {
 			sortLabel = "Recent"
 		}
-		candidates := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", "Open"), footerCommand("^f", m.sessionFilter.label()), footerCommand("^g", sortLabel)}
+		candidates := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb()), footerCommand("^f", m.sessionFilter.label()), footerCommand("^g", sortLabel)}
 		if m.query == "" {
 			candidates = append(candidates, footerCommand("type", "Search"))
 		} else {
@@ -1281,6 +1318,14 @@ func (m dashboardModel) prioritizedFooterWithBase(width int, candidates, base []
 		parts = withCandidate
 	}
 	return padANSI("  "+strings.Join(append(parts, base...), separator), width)
+}
+
+// openVerb names what Enter does: a remote Sessions row is cloned first.
+func (m dashboardModel) openVerb() string {
+	if selected, ok := m.selected(); ok && selected.sessionSource == "remote" {
+		return "Clone"
+	}
+	return "Open"
 }
 
 func (m dashboardModel) renderFooterError(width int, err error) string {
