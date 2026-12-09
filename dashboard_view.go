@@ -718,9 +718,9 @@ func (m dashboardModel) renderPreview(width int) string {
 		return renderPanel("Preview", []string{message}, width, height, 0, 0, false, true)
 	}
 	if m.loading || m.preview.target == "" || m.preview.target != selected.target {
-		return renderPanel(m.previewTitle(selected, "Preview: "+m.displayWorktree(selected)), []string{"Loading…"}, width, height, 0, 0, false, true)
+		return renderPanel(m.previewTitle(selected, m.previewLabel(selected, "Preview: "+m.displayWorktree(selected))), []string{"Loading…"}, width, height, 0, 0, false, true)
 	}
-	title := m.previewTitle(selected, m.preview.title)
+	title := m.previewTitle(selected, m.previewLabel(selected, m.preview.title))
 	lines := m.preview.lines
 	if selected.kind == "session" {
 		lines = append([]string(nil), lines...)
@@ -741,6 +741,19 @@ func (m dashboardModel) renderPreview(width int) string {
 	left := renderPanel(title, lines, leftWidth, height, m.previewOffset, m.xOffset, false, m.panelFocus == panelLeft)
 	right := renderPanel(m.preview.rightTitle, styleGitLog(m.preview.rightLines), width-leftWidth, height, m.rightOffset, m.xOffset, false, m.panelFocus == panelRight)
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, right)
+}
+
+// previewLabel names an agent's preview as its row does: project, with ~ for
+// home, then the Git branch when there is one.
+func (m dashboardModel) previewLabel(selected item, label string) string {
+	if selected.kind != "session" {
+		return label
+	}
+	label = "Preview: " + safeText(agentProject(selected))
+	if branch := agentBranch(m.gitItem(selected)); branch != "-" {
+		label += " · " + branch
+	}
+	return label
 }
 
 func (m dashboardModel) previewTitle(selected item, title string) string {

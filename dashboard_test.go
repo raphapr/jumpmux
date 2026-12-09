@@ -254,7 +254,7 @@ func TestDashboardLayout(t *testing.T) {
 
 	view := model.View()
 	plain := ansi.Strip(view)
-	for _, expected := range []string{"[Agents 2 · All] │ Worktrees 1", "# Project", "Status", "Time  ", "Title", "Branch", "Where", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), "Status", dashboardIcon(doneIcon, "D") + " " + dashboardIcon(unseenAgentIcon, "U"), "Time", "┌─ ▶ Preview: repo ", "↵ Open", "? Help"} {
+	for _, expected := range []string{"[Agents 2 · All] │ Worktrees 1", "# Project", "Status", "Time  ", "Title", "Branch", "Where", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), "Status", dashboardIcon(doneIcon, "D") + " " + dashboardIcon(unseenAgentIcon, "U"), "Time", "┌─ ▶ Preview: other · Selected agent", "↵ Open", "? Help"} {
 		if !strings.Contains(plain, expected) {
 			t.Fatalf("dashboard missing %q:\n%s", expected, plain)
 		}

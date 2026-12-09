@@ -513,6 +513,22 @@ func TestRemoteStatusShowsOnlyWhileSearching(t *testing.T) {
 	}
 }
 
+func TestAgentPreviewTitleMatchesTheRow(t *testing.T) {
+	t.Setenv("HOME", "/home/tester")
+	model := newDashboard("/repo")
+	inRepo := item{kind: "session", target: "%1", cwd: "/src/labs__worktrees/feat-x", title: "fix it"}
+	inHome := item{kind: "session", target: "%2", cwd: "/home/tester", title: "notes"}
+	model.agentGit[inRepo.cwd] = item{gitLoaded: true, branch: "feat/x"}
+	for agent, want := range map[*item]string{&inRepo: "Preview: labs · feat/x", &inHome: "Preview: ~"} {
+		if got := model.previewLabel(*agent, "Preview: feat-x"); got != want {
+			t.Errorf("previewLabel(%s) = %q, want %q", agent.cwd, got, want)
+		}
+	}
+	if got := model.previewLabel(item{kind: "worktree", cwd: "/repo"}, "Preview: repo"); got != "Preview: repo" {
+		t.Fatalf("worktree label = %q", got)
+	}
+}
+
 func TestSearchCursorStaysOnTheBestMatchWhenRemoteRowsLand(t *testing.T) {
 	loose := item{kind: "tmux-session", target: "ai-connectors", title: "ai-connectors", cwd: "/src/github.com/loadsmart/ai-connectors", sessionSource: "discovered"}
 	other := item{kind: "tmux-session", target: "arachnid-tools", title: "arachnid-tools", cwd: "/src/arachnid-tools", sessionSource: "discovered"}
