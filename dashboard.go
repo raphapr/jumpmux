@@ -2992,15 +2992,17 @@ func (m dashboardModel) selectedTarget() string {
 	return ""
 }
 
+// restoreSelection follows the target row; when it is gone, the cursor keeps
+// its position so the next key does not act on the first row instead.
 func (m *dashboardModel) restoreSelection(target string) {
 	rows := m.rows()
-	m.index = 0
 	for index, item := range rows {
 		if item.target == target {
 			m.index = index
 			return
 		}
 	}
+	m.index = max(0, min(m.index, len(rows)-1))
 }
 
 func (m *dashboardModel) applyAgentScope() {

@@ -1720,3 +1720,32 @@ func TestAgentRowsLeadWithTheTitleAndKeepWhere(t *testing.T) {
 		t.Fatalf("narrow agent row hides the cut: %q", row)
 	}
 }
+
+func TestSelectionKeepsItsPositionWhenTheSelectedRowCloses(t *testing.T) {
+	agent := func(target string) item {
+		return item{kind: "session", target: target, pane: target, cwd: "/repo", title: target}
+	}
+	model := newDashboard("/repo")
+	model.agents = []item{agent("%1"), agent("%2"), agent("%3"), agent("%4")}
+	model.allAgents = model.agents
+	model.index = 2
+
+	updated, _ := model.Update(dashboardDataMsg{agents: []item{agent("%1"), agent("%2"), agent("%4")}})
+	if model = updated.(dashboardModel); model.index != 2 || model.agents[model.index].target != "%4" {
+		t.Fatalf("closed row moved the cursor to %d", model.index)
+	}
+	// The last row closing selects the new last row.
+	updated, _ = model.Update(dashboardDataMsg{agents: []item{agent("%1"), agent("%2")}})
+	if model = updated.(dashboardModel); model.index != 1 {
+		t.Fatalf("closed last row moved the cursor to %d", model.index)
+	}
+	// A row that still exists is followed wherever it moves.
+	updated, _ = model.Update(dashboardDataMsg{agents: []item{agent("%2"), agent("%5"), agent("%1")}})
+	if model = updated.(dashboardModel); model.agents[model.index].target != "%2" {
+		t.Fatalf("cursor left the selected row: %d", model.index)
+	}
+	updated, _ = model.Update(dashboardDataMsg{})
+	if model = updated.(dashboardModel); model.index != 0 {
+		t.Fatalf("empty list index = %d", model.index)
+	}
+}

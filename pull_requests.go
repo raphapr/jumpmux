@@ -101,12 +101,27 @@ func listPullRequests(repo string) (map[string][]pullRequest, bool) {
 	run := func(fields string) ([]byte, error, bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), pullRequestQueryTimeout)
 		defer cancel()
-		cmd := boundedCommand(ctx, "gh", "pr", "list", "--state", "all", "--limit", "100", "--json", fields)
-		cmd.Dir = repo
-		output, err := cmd.Output()
-		return output, err, ctx.Err() == context.DeadlineExceeded
+		list := func(state string) ([]byte, error) {
+			cmd := boundedCommand(ctx, "gh", "pr", "list", "--state", state, "--limit", "100", "--json", fields)
+			cmd.Dir = repo
+			return cmd.Output()
+		}
+		all, err := list("all")
+		if err != nil {
+			return nil, err, ctx.Err() == context.DeadlineExceeded
+		}
+		// A full page of the newest PRs can leave out an older open one, so open PRs
+		// are then listed apart. shortcut: merged PRs older than the newest 100 are missed.
+		var page []json.RawMessage
+		if json.Unmarshal(all, &page) != nil || len(page) < 100 {
+			return all, nil, false
+		}
+		open, err := list("open")
+		if err != nil {
+			return nil, err, ctx.Err() == context.DeadlineExceeded
+		}
+		return mergePullRequestLists(open, all), nil, false
 	}
-	// ponytail: cap PR lookup; add pagination if repositories with 100+ PRs miss active branches.
 	baseFields := "number,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository"
 	// Older gh versions reject newer fields, so each failure retries with fewer.
 	// A timeout skips to the fields without statusCheckRollup, which is the slow
@@ -216,6 +231,34 @@ func gitCommonDir(repo string) (string, error) {
 		path = filepath.Join(repo, path)
 	}
 	return filepath.Clean(path), nil
+}
+
+// mergePullRequestLists joins two gh JSON lists, keeping each PR number once.
+// Output that is not a list is returned as is, so parsing reports it.
+func mergePullRequestLists(first, second []byte) []byte {
+	var a, b []json.RawMessage
+	if json.Unmarshal(first, &a) != nil {
+		return first
+	}
+	if json.Unmarshal(second, &b) != nil {
+		return second
+	}
+	seen := map[int]bool{}
+	merged := make([]json.RawMessage, 0, len(a)+len(b))
+	for _, raw := range append(a, b...) {
+		var pr struct {
+			Number int `json:"number"`
+		}
+		if json.Unmarshal(raw, &pr) == nil && pr.Number != 0 {
+			if seen[pr.Number] {
+				continue
+			}
+			seen[pr.Number] = true
+		}
+		merged = append(merged, raw)
+	}
+	output, _ := json.Marshal(merged)
+	return output
 }
 
 func parsePullRequests(output []byte) map[string][]pullRequest {

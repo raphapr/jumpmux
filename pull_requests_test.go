@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -382,5 +383,39 @@ func TestPRCacheMatchesLoadedBranch(t *testing.T) {
 	updated, _ = model.Update(agentGitMsg{{cwd: path, branch: "other", gitLoaded: true}})
 	if got := updated.(dashboardModel).agentGit[path].prNumber; got != 0 {
 		t.Fatalf("failed refresh retained PR on another branch: %d", got)
+	}
+}
+
+func TestFullPullRequestPageAlsoListsOpenPullRequests(t *testing.T) {
+	repo := t.TempDir()
+	if output, err := exec.Command("git", "init", "-q", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, output)
+	}
+	var page []string
+	for number := 200; number > 100; number-- {
+		page = append(page, fmt.Sprintf(`{"number":%d,"state":"MERGED","headRefName":"done-%d"}`, number, number))
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\necho \"$4\" >>\"$GH_LOG\"\ncase \"$4\" in\nopen) printf '%s\\n' '[{\"number\":12,\"state\":\"OPEN\",\"headRefName\":\"old-open\"},{\"number\":200,\"state\":\"MERGED\",\"headRefName\":\"done-200\"}]' ;;\n*) printf '%s\\n' '[" + strings.Join(page, ",") + "]' ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "gh.log")
+	t.Setenv("GH_LOG", log)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	pullRequestMemory.Lock()
+	pullRequestMemory.values = nil
+	pullRequestMemory.Unlock()
+
+	listed, loaded := listPullRequests(repo)
+	if !loaded || len(listed["old-open"]) != 1 || listed["old-open"][0].Number != 12 || len(listed["done-200"]) != 1 || len(listed) != 101 {
+		t.Fatalf("listed = %d branches, old-open %#v, done-200 %#v", len(listed), listed["old-open"], listed["done-200"])
+	}
+	if calls, err := os.ReadFile(log); err != nil || string(calls) != "all\nopen\n" {
+		t.Fatalf("gh states = %q, %v", calls, err)
+	}
+
+	if got := string(mergePullRequestLists([]byte(`[{"number":1}]`), []byte("not json"))); got != "not json" {
+		t.Fatalf("malformed list merged as %q", got)
 	}
 }
