@@ -85,18 +85,21 @@ func (m dashboardModel) refreshState() string {
 	if m.fetching {
 		return "fetching"
 	}
+	if m.tab == tabThreads && m.threadsIndexing {
+		return "indexing"
+	}
 	if m.remoteSearch() && m.remote.fetching {
 		return "fetching repos"
 	}
 	if m.remoteSearch() && m.remote.err != nil {
 		return "repos unavailable"
 	}
-	inFlight := [...]bool{m.agentsInFlight, m.worktreesInFlight, m.sessionsInFlight}[m.tab]
-	loaded := [...]bool{m.agentsLoaded, m.worktreesLoaded, m.sessionsLoaded}[m.tab]
+	inFlight := [...]bool{m.agentsInFlight, m.worktreesInFlight, m.sessionsInFlight, m.threadsInFlight}[m.tab]
+	loaded := [...]bool{m.agentsLoaded, m.worktreesLoaded, m.sessionsLoaded, m.threadsLoaded}[m.tab]
 	if inFlight && !loaded {
 		return "refreshing"
 	}
-	viewErr := [...]error{m.agentErr, m.worktreeErr, m.sessionsErr}[m.tab]
+	viewErr := [...]error{m.agentErr, m.worktreeErr, m.sessionsErr, m.threadsErr}[m.tab]
 	updated := m.lastRefresh[m.tab]
 	if viewErr != nil {
 		return "stale"
@@ -146,10 +149,16 @@ func (m dashboardModel) tabLabels() [tabCount]string {
 		fmt.Sprintf("Agents %d", len(m.agents)),
 		fmt.Sprintf("Worktrees %d", len(m.worktrees)),
 		fmt.Sprintf("Sessions %d/%d", liveSessions, localSessions),
+		fmt.Sprintf("History %d", len(m.threadRows())),
+	}
+	if !m.threadsLoaded {
+		labels[tabThreads] = "History"
 	}
 	switch m.tab {
 	case tabAgents:
 		labels[tabAgents] = fmt.Sprintf("[Agents %d · %s]", len(m.agents), m.scope.displayLabel())
+	case tabThreads:
+		labels[tabThreads] = fmt.Sprintf("[History %d · %s · %s]", len(m.threadRows()), m.threadFilter.label(), m.threadScopeLabel())
 	case tabSessions:
 		labels[tabSessions] = fmt.Sprintf("[Sessions %d/%d · %s]", liveSessions, localSessions, m.sessionFilter.label())
 	default:
@@ -166,6 +175,12 @@ func (m dashboardModel) tabLabels() [tabCount]string {
 		}
 		if m.tab == tabWorktrees {
 			labels[tabWorktrees] = fmt.Sprintf("[Worktrees %d]", len(m.worktrees))
+		}
+	}
+	if 2+ansi.StringWidth(strings.Join(labels[:], " │ ")) > m.width {
+		labels[tabThreads] = "H"
+		if m.tab == tabThreads {
+			labels = [tabCount]string{fmt.Sprintf("A %d", len(m.agents)), fmt.Sprintf("W %d", len(m.worktrees)), "S", fmt.Sprintf("[H %d %s]", len(m.threadRows()), m.threadFilter.label())}
 		}
 	}
 	if m.tab == tabSessions && 2+ansi.StringWidth(strings.Join(labels[:], " │ ")) > m.width {
@@ -213,6 +228,8 @@ func (m dashboardModel) renderTable(width int) string {
 			label, loaded = "worktrees", m.worktreesLoaded
 		case tabSessions:
 			label, loaded = "sessions", m.sessionsLoaded
+		case tabThreads:
+			label, loaded = "past sessions", m.threadsLoaded
 		}
 		message := "No " + label + "."
 		if !loaded {
@@ -222,6 +239,18 @@ func (m dashboardModel) renderTable(width int) string {
 			if !m.worktreeScopeAll {
 				message += " s shows all repos."
 			}
+		} else if m.tab == tabThreads && m.query != "" {
+			message = "No past sessions match “" + safeText(m.query) + "”. Esc clears search."
+			switch {
+			case m.threadFilter == threadFilterClosed && !m.threadProject:
+				message = "No closed sessions match “" + safeText(m.query) + "”. Ctrl+f includes live ones."
+			case m.threadFilter != threadFilterAll || m.threadProject:
+				message = "No " + strings.ToLower(m.threadFilter.label()) + " sessions match in " + strings.ToLower(m.threadScopeLabel()) + ". Ctrl+f and Ctrl+a widen."
+			}
+		} else if m.tab == tabThreads && (m.threadFilter != threadFilterAll || m.threadProject) {
+			message = "No " + strings.ToLower(m.threadFilter.label()) + " sessions in " + strings.ToLower(m.threadScopeLabel()) + ". Ctrl+f changes the filter, Ctrl+a the scope."
+		} else if m.tab == tabThreads {
+			message = "No Pi sessions found."
 		} else if m.query != "" {
 			if m.tab == tabSessions {
 				message = "No sessions match “" + safeText(m.query) + "”. Esc clears search."
@@ -278,6 +307,22 @@ type tableColumns struct {
 }
 
 func (m dashboardModel) columns(width int, rows []item) tableColumns {
+	if m.tab == tabThreads {
+		// State, Title, Project, Updated, Msgs; Msgs and Project go on narrow rows.
+		c := tableColumns{status: 6, elapsed: 11, windows: 6, project: 8}
+		for _, thread := range rows {
+			c.project = max(c.project, ansi.StringWidth(agentProject(thread))+1)
+		}
+		c.project = min(c.project, 22)
+		if width < 70 {
+			c.windows = 0
+		}
+		if width < 56 {
+			c.project = 0
+		}
+		c.tail = max(1, width-2-c.status-c.project-c.elapsed-c.windows)
+		return c
+	}
 	if m.tab == tabSessions {
 		name, windows, last := 9, 5, 11
 		for _, item := range rows {
@@ -429,6 +474,10 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 
 func (m dashboardModel) tableHeader(width int, c tableColumns) string {
 	cells := []string{}
+	if m.tab == tabThreads {
+		cells = append(cells, cell("State", c.status), cell("Title", c.tail), cell("Project", c.project), cell("Updated", c.elapsed), cell("Msgs", c.windows))
+		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
+	}
 	if m.tab == tabSessions {
 		cells = append(cells, cell("Session", c.name), cell("Path", c.path))
 		if c.agents > 0 {
@@ -460,6 +509,25 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 	prefix := renderCell(textStyle, marker, 2, background)
 
 	line := prefix
+	if m.tab == tabThreads {
+		state := threadState(item)
+		stateStyle := mutedStyle
+		if item.pane != "" {
+			stateStyle = statusStyle(item, m.now)
+		}
+		title, titleStyle := item.title, textStyle
+		if title == "" {
+			title, titleStyle = "(no prompt yet)", mutedStyle
+		}
+		messages := "…"
+		if item.thread.Full || item.thread.Messages > 0 {
+			messages = strconv.Itoa(item.thread.Messages)
+		}
+		line += renderCell(stateStyle, state, c.status, background) + renderCell(titleStyle, fitCell(title, c.tail), c.tail, background)
+		line += renderCell(textStyle, fitCell(agentProject(item), c.project), c.project, background)
+		line += renderCell(mutedStyle, relativeAge(item.updated), c.elapsed, background) + renderCell(mutedStyle, messages, c.windows, background)
+		return padANSIBackground(line, width, background)
+	}
 	if m.tab == tabSessions {
 		icon, style := sessionIcon(item)
 		windows, last := "-", "-"
@@ -722,6 +790,9 @@ func (m dashboardModel) renderPreview(width int) string {
 	}
 	title := m.previewTitle(selected, m.previewLabel(selected, m.preview.title))
 	lines := m.preview.lines
+	if selected.kind == "thread" {
+		lines = threadPreviewLines(selected, width-4)
+	}
 	if selected.kind == "session" {
 		lines = append([]string(nil), lines...)
 		index := 0
@@ -763,6 +834,14 @@ func (m dashboardModel) previewTitle(selected item, title string) string {
 	}
 	state := "cached"
 	switch selected.kind {
+	case "thread":
+		state = "closed"
+		if selected.pane != "" {
+			state = "live"
+		}
+		if selected.thread.Model != "" {
+			state += " · " + safeText(selected.thread.Model)
+		}
 	case "tmux-session":
 		if selected.muxSessionID != "" {
 			state = "live"
@@ -797,7 +876,7 @@ func (m dashboardModel) renderActionMenu(width, height int) string {
 	if !m.actionSidebar() {
 		return renderPanel("Actions", lines, width, height, offset, 0, false, true)
 	}
-	title := [...]string{"AGENT ACTIONS", "WORKTREE ACTIONS", "SESSION ACTIONS"}[m.tab]
+	title := [...]string{"AGENT ACTIONS", "WORKTREE ACTIONS", "SESSION ACTIONS", "HISTORY ACTIONS"}[m.tab]
 	return renderActionSidebar(title, lines, width, height, offset)
 }
 
@@ -856,7 +935,7 @@ func (m dashboardModel) actionMenuBody(width int) ([]string, []int) {
 	lines := make([]string, 0, len(entries)+8)
 	selectedItem, _ := m.selected()
 	identity := selectedItem.title
-	if m.tab != tabSessions {
+	if !m.searchFirst() {
 		identity = m.displayWorktree(selectedItem)
 	}
 	lines = append(lines, headerStyle.Render(truncate(safeText(identity), max(1, width-6))))
@@ -1235,6 +1314,8 @@ func (m dashboardModel) renderFooter(width int) string {
 		viewErr = m.worktreeErr
 	case tabSessions:
 		viewErr = m.sessionsErr
+	case tabThreads:
+		viewErr = m.threadsErr
 	}
 	if m.err != nil {
 		viewErr = m.err
@@ -1248,11 +1329,13 @@ func (m dashboardModel) renderFooter(width int) string {
 	if m.filter {
 		input := m.filterInputs[m.tab]
 		styleTextInput(&input)
-		if m.tab == tabSessions {
+		if m.searchFirst() {
 			separator := borderStyle.Render(" │ ")
 			base := []string{footerCommand("Esc", "Clear"), footerCommand("^c", "Quit")}
 			optional := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb())}
-			if selected, ok := m.selected(); ok && selected.muxSessionID != "" {
+			if m.tab == tabThreads {
+				optional = append(optional, footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel()))
+			} else if selected, ok := m.selected(); ok && selected.muxSessionID != "" {
 				optional = append(optional, footerCommand("^r", "Remove"))
 			}
 			controls := []string{}
@@ -1277,7 +1360,17 @@ func (m dashboardModel) renderFooter(width int) string {
 	if m.query != "" {
 		filterLabel = "Filter:" + truncate(safeText(m.query), 12)
 	}
-	nextTab := [...]string{"Worktrees", "Sessions", "Agents"}[m.tab]
+	nextTab := [...]string{"Worktrees", "Sessions", "History", "Agents"}[m.tab]
+	if m.tab == tabThreads {
+		candidates := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb()), footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel())}
+		if m.query == "" {
+			candidates = append(candidates, footerCommand("type", "Search"))
+		} else {
+			candidates = append(candidates, footerCommand("^g", map[bool]string{true: "Newest", false: "Best match"}[m.threadSortRecent]), footerCommand("Esc", "Clear"))
+		}
+		candidates = append(candidates, footerCommand("Tab", "Next"), footerCommand("Space", "Actions"))
+		return m.prioritizedFooterWithBase(width, candidates, []string{footerCommand("?", "Help"), footerCommand("^c", "Quit")})
+	}
 	if m.tab == tabSessions {
 		sortLabel := "Grouped"
 		if m.sessionSortRecent {
@@ -1333,8 +1426,63 @@ func (m dashboardModel) prioritizedFooterWithBase(width int, candidates, base []
 	return padANSI("  "+strings.Join(append(parts, base...), separator), width)
 }
 
+// threadPreviewLines summarizes a thread: how it started, where it stopped,
+// and how to reach it.
+func threadPreviewLines(thread item, width int) []string {
+	record := thread.thread
+	label := func(name, value string) []string {
+		var lines []string
+		for index, line := range strings.Split(ansi.Wrap(value, max(10, width-8), ""), "\n") {
+			prefix := strings.Repeat(" ", 8)
+			if index == 0 {
+				prefix = fmt.Sprintf("%-8s", name)
+			}
+			lines = append(lines, mutedStyle.Render(prefix)+textStyle.Render(line))
+		}
+		return lines
+	}
+	lines := label("First", cmp.Or(safeText(record.Prompt), "(no prompt yet)"))
+	reply := safeText(record.Reply)
+	if reply == "" && !record.Full {
+		reply = "(reading…)"
+	}
+	if lines = append(lines, label("Last", cmp.Or(reply, "(no reply yet)"))...); len(lines) > 9 {
+		lines = append(lines[:8], mutedStyle.Render(strings.Repeat(" ", 8)+"…"))
+	}
+	where := safeText(compactHome(thread.cwd))
+	if info, err := os.Stat(thread.cwd); err != nil || !info.IsDir() {
+		where += " (folder no longer exists)"
+	}
+	if location := paneLocation(thread); location != "" {
+		where = location + " · " + where
+	}
+	lines = append(lines, label("Where", where)...)
+	ago := func(value time.Time) string {
+		age := relativeAge(value)
+		if strings.Contains(age, "-") || age == "now" {
+			return age
+		}
+		return age + " ago"
+	}
+	when := "started " + ago(record.Started) + " · last active " + ago(thread.updated)
+	if record.Messages > 0 {
+		when += fmt.Sprintf(" · %d messages", record.Messages)
+	}
+	lines = append(lines, label("When", when)...)
+	if record.Parent != "" {
+		lines = append(lines, label("Tree", "fork of another session")...)
+	}
+	return append(lines, label("Resume", threadResumeCommand(thread))...)
+}
+
 // openVerb names what Enter does: a remote Sessions row is cloned first.
 func (m dashboardModel) openVerb() string {
+	if selected, ok := m.selected(); ok && selected.kind == "thread" {
+		if selected.pane != "" {
+			return "Jump"
+		}
+		return "Resume"
+	}
 	if selected, ok := m.selected(); ok && selected.sessionSource == "remote" {
 		return "Clone"
 	}
@@ -1343,7 +1491,7 @@ func (m dashboardModel) openVerb() string {
 
 func (m dashboardModel) renderFooterError(width int, err error) string {
 	helpQuit := []string{footerCommand("?", "Help"), footerCommand("q", "Quit")}
-	if m.tab == tabSessions {
+	if m.searchFirst() {
 		helpQuit = []string{footerCommand("^c", "Quit")}
 	}
 	// Esc clears action errors only; refresh errors stay until a refresh succeeds.

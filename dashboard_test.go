@@ -1099,7 +1099,7 @@ func TestDashboardNavigationPreviewModesAndWideLayout(t *testing.T) {
 		t.Fatalf("g index = %d", model.index)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
-	if got := updated.(dashboardModel).tab; got != tabSessions {
+	if got := updated.(dashboardModel).tab; got != tabThreads {
 		t.Fatalf("Shift+Tab tab = %d", got)
 	}
 
@@ -1359,7 +1359,7 @@ func TestHelpGroupsKeysAndLeadsWithCurrentTab(t *testing.T) {
 	}
 
 	model := newDashboard("/repo")
-	model.width, model.height, model.help = 150, 40, true
+	model.width, model.height, model.help = 150, 44, true
 	view := ansi.Strip(model.View())
 	if !strings.Contains(view, "Help · Keys ") || strings.Contains(view, "j/k Scroll") {
 		t.Fatalf("wide help should fit without scrolling:\n%s", view)

@@ -13,6 +13,8 @@
 | `Home` / `End`                            | First/last Session row                                                 |
 | `1`–`9`                                   | Open that numbered row in Agents or Worktrees                          |
 | `Tab` / `Shift+Tab`                       | Next / previous tab                                                    |
+| History: type, `Enter`, `Ctrl+o`          | Search, jump or resume, fork                                           |
+| History: `Ctrl+f`, `Ctrl+a`, `Ctrl+g`     | Cycle the filter, switch the scope, switch the search order            |
 | `Enter`                                   | Focus the selected agent/worktree or switch/create a tmux session      |
 | `/`                                       | Fuzzy-filter Agents or Worktrees                                       |
 | Type, except `O` / `P` / initial `?`      | Search Sessions immediately                                            |
@@ -111,6 +113,20 @@ Ignored files are not stashed; Git deletes them with the worktree. The confirmat
 Press `X` to remove every worktree whose pull request merged. The confirmation lists each one. A worktree with changed or untracked files, or one open in a tmux pane, is skipped and says why; jumpmux never stashes or discards in bulk. `Enter` removes the rest and keeps their branches. `D` also deletes each branch that still points at the commit that merged; a branch with later commits stays. Before each removal jumpmux reads the pull request again, from GitHub data at most a minute old. The primary, current, locked, and stale worktrees are never offered.
 
 Press `s` on the Worktrees tab to also list the worktrees of other repositories: those where an agent runs and those of configured sessions. The tab label then reads `Worktrees N · All`, and the choice resets when jumpmux exits. Actions run in the selected row's repository, including `a` and `A`. Each repository uses its own default branch, and jumpmux calls `gh pr list` once per listed repository.
+
+### History
+
+The History tab lists your past Pi sessions: the closed session files under `~/.pi/agent/sessions`, newest first. Live sessions are on the Agents tab, so they are left out until `Ctrl+f` includes them. It follows `PI_CODING_AGENT_SESSION_DIR` and `PI_CODING_AGENT_DIR`. Open it with `Tab` or `jumpmux -t history`.
+
+Each row shows State, Title, Project, Updated, and Msgs. State is a word: `live` when a tmux pane has the session open, `ask` when that agent waits for you, `fork` for a closed session forked from another, and `-` for other closed sessions. The Title is the name set with `/name`, else the first line of the first prompt. Project shows the home directory as `~`. Msgs counts user and assistant messages. Narrow terminals hide Msgs, then Project.
+
+Type to search, as in Sessions. Every word must appear in the title, the first prompt, the last reply, or the folder; case does not matter. A session whose title has all the words sorts first, then the newest. While searching, `Ctrl+g` switches to newest first. `Ctrl+f` cycles Closed, All, Live, and Named. `Ctrl+a` switches between all projects and this project, which is the folder jumpmux started in and its `__worktrees`. The tab label shows the count, the filter, and the scope.
+
+The preview shows the first prompt, the last reply, the tmux location and folder, when the session started and was last active, and the command to resume it by hand. It says when the folder no longer exists.
+
+`Enter` on a live session jumps to its pane and never starts a second copy; jumpmux reads the live agents again first. On a closed one it opens a window in the project's tmux session, creating the session when needed, and runs the first word of `agent.command` with `--session <file>` in the session's folder. `Ctrl+o` does the same with `--fork <file>`, which continues in a new session file and leaves the original as it is. A session whose folder is gone is refused with the reason, since Pi resumes a session in its folder.
+
+jumpmux reads the start of each file at once for the title, then reads new or changed files in full in the background for the name, the last reply, the model, and the message count. The header shows `indexing` meanwhile, and Msgs shows `…`. A file that grew is read from where the last read stopped. The index is kept in `~/.cache/jumpmux/history.json`, readable only by you, because it holds prompts and replies. jumpmux lists them once at start, so the tab shows a count, then only while the tab is open. The count follows the filter and scope. [`history.exclude`](configuration.md) hides sessions by folder or title. jumpmux never changes a session file: rename and delete stay in Pi's `/resume`.
 
 ### Git
 

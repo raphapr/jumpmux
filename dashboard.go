@@ -26,8 +26,24 @@ const (
 	tabAgents = iota
 	tabWorktrees
 	tabSessions
+	tabThreads
 	tabCount
 )
+
+type threadFilter uint8
+
+// Closed is the default: live sessions are on the Agents tab already.
+const (
+	threadFilterClosed threadFilter = iota
+	threadFilterAll
+	threadFilterLive
+	threadFilterNamed
+	threadFilterCount
+)
+
+func (filter threadFilter) label() string {
+	return [...]string{"Closed", "All", "Live", "Named"}[filter]
+}
 
 type sessionFilter uint8
 
@@ -149,6 +165,14 @@ type dashboardModel struct {
 	mergedSkips   []string
 	mergedRequest uint64
 
+	threads                         []item
+	threadsLoaded, threadsInFlight  bool
+	threadsIndexing                 bool
+	threadsErr                      error
+	threadGeneration                uint64
+	threadFilter                    threadFilter
+	threadProject, threadSortRecent bool
+
 	// cloneCancel stops the clone in flight. cloneStopping waits for it to
 	// remove its partial directory; cloneQuit then quits.
 	cloneCancel   context.CancelFunc
@@ -220,6 +244,7 @@ const (
 	menuNextAttention
 	menuFetch
 	menuRemoveMerged
+	menuForkThread
 )
 
 type actionMenuEntry struct {
@@ -253,6 +278,13 @@ type mergedChecksMsg struct {
 	skips   []string
 }
 
+type threadDataMsg struct {
+	generation uint64
+	threads    []item
+	indexing   bool
+	err        error
+}
+
 // cloneDoneMsg ends a clone started from Sessions; request rejects a clone
 // that was cancelled or replaced.
 type cloneDoneMsg struct {
@@ -278,9 +310,17 @@ type worktreeActionMsg struct {
 }
 
 // dashboardJumpCommand lets Bubble Tea restore the terminal before tmux takes control.
-type dashboardJumpCommand struct{ selected item }
+type dashboardJumpCommand struct {
+	selected item
+	fork     bool
+}
 
-func (command dashboardJumpCommand) Run() error  { return jump(command.selected) }
+func (command dashboardJumpCommand) Run() error {
+	if command.selected.kind == "thread" {
+		return openThread(command.selected, command.fork)
+	}
+	return jump(command.selected)
+}
 func (dashboardJumpCommand) SetStdin(io.Reader)  {}
 func (dashboardJumpCommand) SetStdout(io.Writer) {}
 func (dashboardJumpCommand) SetStderr(io.Writer) {}
@@ -346,7 +386,7 @@ type previewTickMsg uint64
 func newDashboard(cwd string) dashboardModel {
 	nerdFontEnabled = true
 	applyColorScheme(schemeDefault)
-	return dashboardModel{cwd: cwd, now: time.Now(), width: 80, height: 24, previewSize: defaultPreviewSize, previewEnabled: [tabCount]bool{true, true, true}, scheme: schemeDefault, focused: true, columnOrder: defaultColumns, worktreeGeneration: 1, agentGit: map[string]item{}, gitCache: map[string]item{}, prCache: map[string]item{}, filterInputs: [tabCount]textinput.Model{newTextInput("/"), newTextInput("/"), newTextInput("search: ")}, themePickerInput: newTextInput("filter: "), actionTextInput: newTextInput(""), agentsInFlight: true, worktreesInFlight: true, sessionsInFlight: true}
+	return dashboardModel{cwd: cwd, now: time.Now(), width: 80, height: 24, previewSize: defaultPreviewSize, previewEnabled: [tabCount]bool{true, true, true, true}, scheme: schemeDefault, focused: true, columnOrder: defaultColumns, worktreeGeneration: 1, agentGit: map[string]item{}, gitCache: map[string]item{}, prCache: map[string]item{}, filterInputs: [tabCount]textinput.Model{newTextInput("/"), newTextInput("/"), newTextInput("search: "), newTextInput("search: ")}, themePickerInput: newTextInput("filter: "), actionTextInput: newTextInput(""), agentsInFlight: true, worktreesInFlight: true, sessionsInFlight: true}
 }
 
 func newTextInput(prompt string) textinput.Model {
@@ -473,6 +513,9 @@ func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
 			return nil
 		}
 	}
+	if m.tab == tabThreads {
+		return []actionMenuEntry{{menuOpen, m.openVerb(), "enter", m.openVerb()}, {menuForkThread, "Fork into a new session", "ctrl+o", "Fork"}}
+	}
 	if m.tab == tabSessions {
 		entries := []actionMenuEntry{{menuOpen, m.openVerb(), "O", m.openVerb()}}
 		if selected.muxSessionID != "" {
@@ -581,14 +624,24 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 		return m, func() tea.Msg {
 			return worktreeActionMsg{notice: "Opened previous session", quit: true, err: switchToLastTmuxSession()}
 		}
-	case menuOpen:
+	case menuOpen, menuForkThread:
+		if ok && selected.kind == "thread" {
+			fork := action == menuForkThread
+			m.action, m.err = actionRunning, nil
+			return m, tea.Exec(dashboardJumpCommand{selected: selected, fork: fork}, func(err error) tea.Msg {
+				return worktreeActionMsg{quit: true, err: err}
+			})
+		}
+		if action == menuForkThread {
+			return m, nil
+		}
 		if ok && selected.sessionSource == "remote" {
 			m.action, m.actionTarget = actionCloneRepository, selected
 			return m, nil
 		}
 		if ok {
 			m.action, m.err = actionRunning, nil
-			return m, tea.Exec(dashboardJumpCommand{selected}, func(err error) tea.Msg {
+			return m, tea.Exec(dashboardJumpCommand{selected: selected}, func(err error) tea.Msg {
 				return worktreeActionMsg{quit: true, err: err}
 			})
 		}
@@ -613,7 +666,7 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 	case menuNextAttention:
 		if agent, waiting := nextAttentionAgent(m.agents); waiting {
 			m.action, m.err = actionRunning, nil
-			return m, tea.Exec(dashboardJumpCommand{agent}, func(err error) tea.Msg {
+			return m, tea.Exec(dashboardJumpCommand{selected: agent}, func(err error) tea.Msg {
 				return worktreeActionMsg{quit: true, err: err}
 			})
 		}
@@ -944,7 +997,9 @@ func newDashboardForLaunch(cwd, launchSessionID string) dashboardModel {
 }
 
 func (m dashboardModel) Init() tea.Cmd {
-	return tea.Batch(refreshAgents(), m.refreshWorktrees(), refreshSessions(m.sessionGeneration), nextTick(), nextClockAfter(clockInterval), tea.EnableReportFocus)
+	// History loads once at start so its tab shows a count; after that it
+	// refreshes only while its tab is open.
+	return tea.Batch(refreshAgents(), m.refreshWorktrees(), refreshSessions(m.sessionGeneration), refreshThreads(m.threadGeneration), nextTick(), nextClockAfter(clockInterval), tea.EnableReportFocus)
 }
 
 func nextTick() tea.Cmd {
@@ -1013,6 +1068,19 @@ func refreshSessions(generation uint64) tea.Cmd {
 	}
 }
 
+// refreshThreads lists every Pi session and marks the ones a live agent has open.
+func refreshThreads(generation uint64) tea.Cmd {
+	return func() tea.Msg {
+		threads, indexing, err := listThreads()
+		if err == nil {
+			if agents, agentErr := listLiveAgents(); agentErr == nil {
+				attachLiveThreads(threads, agents)
+			}
+		}
+		return threadDataMsg{generation: generation, threads: threads, indexing: indexing, err: err}
+	}
+}
+
 func refreshWorktreeList(cwd string, others []string, generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		items, err := listRepositoryWorktrees(cwd, others)
@@ -1037,7 +1105,7 @@ func (m *dashboardModel) queueRefreshes() []tea.Cmd {
 		commands = append(commands, refreshAgents())
 	}
 	// Sessions shows no worktree data; switching tabs refreshes it right away.
-	if !m.worktreesInFlight && m.tab != tabSessions {
+	if !m.worktreesInFlight && !m.searchFirst() {
 		m.worktreesInFlight = true
 		m.worktreeGeneration++
 		commands = append(commands, m.refreshWorktrees())
@@ -1046,6 +1114,12 @@ func (m *dashboardModel) queueRefreshes() []tea.Cmd {
 		m.sessionsInFlight = true
 		m.sessionGeneration++
 		commands = append(commands, refreshSessions(m.sessionGeneration))
+	}
+	// Threads are listed only while their tab is open.
+	if m.tab == tabThreads && !m.threadsInFlight {
+		m.threadsInFlight = true
+		m.threadGeneration++
+		commands = append(commands, refreshThreads(m.threadGeneration))
 	}
 	return commands
 }
@@ -1411,6 +1485,11 @@ func (m *dashboardModel) requestPreview(item item) tea.Cmd {
 		item.prCheck, item.prFailedChecks = details.prCheck, details.prFailedChecks
 		return loadAgentPreview(item, request)
 	}
+	if item.kind == "thread" {
+		// The view builds the lines from the row, so there is nothing to load.
+		m.preview, m.loading = previewData{request: request, target: item.target, kind: item.kind, title: "History"}, false
+		return nil
+	}
 	if item.kind == "tmux-session" {
 		if changed || m.preview.target == "" {
 			m.preview = sessionPreview(item, request)
@@ -1551,6 +1630,36 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if !m.diff && !hasAfter {
 			m.preview, m.loading = previewData{}, false
 		}
+		return m, nil
+	case threadDataMsg:
+		if msg.generation != m.threadGeneration {
+			return m, nil
+		}
+		m.threadsInFlight = false
+		if m.refreshPaused() {
+			return m, nil
+		}
+		m.threadsLoaded, m.threadsErr, m.threadsIndexing = true, msg.err, msg.indexing
+		if msg.err != nil {
+			return m, nil
+		}
+		m.lastRefresh[tabThreads] = m.now
+		if m.tab != tabThreads {
+			m.threads = msg.threads
+			return m, nil
+		}
+		target, index := m.selectedTarget(), m.index
+		m.threads = msg.threads
+		m.restoreSelection(target)
+		// A search whose cursor is on the best match stays on it as results change.
+		if m.query != "" && index == 0 {
+			m.index = 0
+		}
+		if selected, ok := m.selected(); ok && !m.diff {
+			cmd := m.requestPreview(selected)
+			return m, cmd
+		}
+		m.preview, m.loading = previewData{}, false
 		return m, nil
 	case dashboardDataMsg:
 		if m.refreshPaused() {
@@ -1875,7 +1984,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		m.action = actionRunning
-		return m, tea.Exec(dashboardJumpCommand{msg.session}, func(err error) tea.Msg {
+		return m, tea.Exec(dashboardJumpCommand{selected: msg.session}, func(err error) tea.Msg {
 			return worktreeActionMsg{quit: true, err: err}
 		})
 	case agentNameMsg:
@@ -2151,6 +2260,33 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.tab == tabSessions && key == "ctrl+r" {
 		return m.executeAction(menuRemove)
 	}
+	if m.tab == tabThreads {
+		switch key {
+		case "ctrl+o":
+			return m.executeAction(menuForkThread)
+		case "ctrl+f", "ctrl+a", "ctrl+g":
+			m.clearActionError()
+			target := m.selectedTarget()
+			switch key {
+			case "ctrl+f":
+				m.threadFilter = (m.threadFilter + 1) % threadFilterCount
+				m.setNotice("History: " + m.threadFilter.label())
+			case "ctrl+a":
+				m.threadProject = !m.threadProject
+				m.setNotice("History: " + m.threadScopeLabel())
+			default:
+				m.threadSortRecent = !m.threadSortRecent
+				m.setNotice("History: " + map[bool]string{true: "Newest first", false: "Best match first"}[m.threadSortRecent])
+			}
+			m.restoreSelection(target)
+			if selected, ok := m.selected(); ok {
+				cmd := m.requestPreview(selected)
+				return m, cmd
+			}
+			m.preview, m.loading = previewData{}, false
+			return m, nil
+		}
+	}
 	if m.tab == tabSessions && key == "ctrl+g" {
 		m.clearActionError()
 		target := m.selectedTarget()
@@ -2159,7 +2295,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.restoreSelection(target)
 		return m, nil
 	}
-	if m.tab == tabSessions && (key == "ctrl+j" || key == "ctrl+k" || key == "ctrl+n" || key == "ctrl+p") {
+	if m.searchFirst() && (key == "ctrl+j" || key == "ctrl+k" || key == "ctrl+n" || key == "ctrl+p") {
 		delta := 1
 		if key == "ctrl+k" || key == "ctrl+p" {
 			delta = -1
@@ -2171,7 +2307,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	if m.tab == tabSessions && (key == "pgup" || key == "pgdown") {
+	if m.searchFirst() && (key == "pgup" || key == "pgdown") {
 		delta := m.previewVisibleHeight()
 		if key == "pgup" {
 			delta = -delta
@@ -2180,7 +2316,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.scrollFocusedPanel(delta)
 		return m, nil
 	}
-	if m.tab == tabSessions && (key == "home" || key == "end") {
+	if m.searchFirst() && (key == "home" || key == "end") {
 		if key == "home" {
 			m.index = 0
 		} else {
@@ -2205,13 +2341,13 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "tab":
 			return m.switchTab((m.tab + 1) % tabCount)
 		case "enter":
-			if m.tab == tabSessions {
+			if m.searchFirst() {
 				return m.executeAction(menuOpen)
 			}
 			m.filter = false
 			m.filterInputs[m.tab].Blur()
 		case "up", "down":
-			if m.tab == tabSessions {
+			if m.searchFirst() {
 				delta := 1
 				if key == "up" {
 					delta = -1
@@ -2320,7 +2456,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if m.tab == tabSessions && msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+	if m.searchFirst() && msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
 		m.clearActionError()
 		m.filter = true
 		m.filterInputs[m.tab].SetValue(m.query)
@@ -2348,7 +2484,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.resizePreview(delta)
 		return m, nil
 	}
-	if m.tab != tabSessions && len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+	if !m.searchFirst() && len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
 		for index, row := range m.rows() {
 			if m.jumpNumber(row, index) == int(key[0]-'0') {
 				m.index = index
@@ -2442,11 +2578,11 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "k", "up":
 		m.move(-1)
 	case "g", "home":
-		if m.tab != tabSessions {
+		if !m.searchFirst() {
 			m.index = 0
 		}
 	case "G", "end":
-		if m.tab != tabSessions {
+		if !m.searchFirst() {
 			m.index = max(0, len(m.rows())-1)
 		}
 	case "ctrl+u":
@@ -2464,7 +2600,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
-	if key == "j" || key == "down" || key == "k" || key == "up" || (m.tab != tabSessions && (key == "g" || key == "G" || key == "home" || key == "end")) {
+	if key == "j" || key == "down" || key == "k" || key == "up" || (!m.searchFirst() && (key == "g" || key == "G" || key == "home" || key == "end")) {
 		if selected, ok := m.selected(); ok {
 			cmd := m.requestPreview(selected)
 			return m, cmd
@@ -2725,11 +2861,16 @@ func (m dashboardModel) switchTab(tab int) (tea.Model, tea.Cmd) {
 	}
 	// Other tabs refresh fewer worktrees, so the new tab refreshes right away.
 	var refresh tea.Cmd
-	if tab != tabSessions && !m.worktreesInFlight && !m.refreshPaused() {
+	if tab != tabSessions && tab != tabThreads && !m.worktreesInFlight && !m.refreshPaused() {
 		m.worktreeGitRefreshed, m.worktreeFullRefreshed = time.Time{}, time.Time{}
 		m.worktreesInFlight = true
 		m.worktreeGeneration++
 		refresh = m.refreshWorktrees()
+	}
+	if tab == tabThreads && !m.threadsInFlight && !m.refreshPaused() {
+		m.threadsInFlight = true
+		m.threadGeneration++
+		refresh = refreshThreads(m.threadGeneration)
 	}
 	m.queries[m.tab], m.tabTargets[m.tab] = m.query, m.selectedTarget()
 	m.filterInputs[m.tab].Blur()
@@ -2880,6 +3021,12 @@ func helpSections() []helpSection {
 			{"Ctrl+g", "Grouped or recent order"},
 			{"icons", dashboardIcon(" live   configured   discovered   remote", "L live  C configured  R discovered  + remote")},
 		}},
+		{"History tab", tabThreads, []helpRow{
+			{"type", "Search titles, prompts, last replies, folders"},
+			{"Enter", "Resume a past session, or jump to a live one"},
+			{"Ctrl+o", "Fork into a new session"},
+			{"Ctrl+f/a/g", "Filter / project scope / search order"},
+		}},
 		{"Everywhere", tabCount, []helpRow{
 			{"j/k, ↓/↑", "Move down / up (Agents, Worktrees)"},
 			{"g/G, Home/End", "First / last row"},
@@ -3020,6 +3167,8 @@ func (m dashboardModel) rows() []item {
 		rows = m.agents
 	case tabWorktrees:
 		rows = m.worktrees
+	case tabThreads:
+		return m.threadRows()
 	case tabSessions:
 		rows = slices.DeleteFunc(slices.Clone(m.sessions), func(item item) bool {
 			// Uncloned repositories appear only while searching.
@@ -3325,4 +3474,68 @@ func (m dashboardModel) visibleRowStart() int {
 		return m.index - visible + 1
 	}
 	return 0
+}
+
+// searchFirst reports the tabs where typing searches at once, so letters are
+// not commands there.
+func (m dashboardModel) searchFirst() bool { return m.tab == tabSessions || m.tab == tabThreads }
+
+func (m dashboardModel) threadScopeLabel() string {
+	if m.threadProject {
+		return "This project"
+	}
+	return "All projects"
+}
+
+// threadRows applies the scope, the filter, and the search. Every search word
+// must appear in the title, first prompt, last reply, or folder; a thread
+// whose title has them all sorts first, then the newest.
+func (m dashboardModel) threadRows() []item {
+	// Another tab's search must not change what History counts.
+	query := m.queries[tabThreads]
+	if m.tab == tabThreads {
+		query = m.query
+	}
+	words := strings.Fields(strings.ToLower(query))
+	rows := make([]item, 0, len(m.threads))
+	titled := 0
+	for _, thread := range m.threads {
+		if m.threadProject && !pathWithin(thread.cwd, m.cwd) && !pathWithin(thread.cwd, m.cwd+"__worktrees") {
+			continue
+		}
+		switch m.threadFilter {
+		case threadFilterLive:
+			if thread.pane == "" {
+				continue
+			}
+		case threadFilterClosed:
+			if thread.pane != "" {
+				continue
+			}
+		case threadFilterNamed:
+			if thread.thread.Name == "" {
+				continue
+			}
+		}
+		if len(words) == 0 {
+			rows = append(rows, thread)
+			continue
+		}
+		search, title := thread.thread.search, strings.ToLower(thread.title)
+		inTitle := true
+		matched := !slices.ContainsFunc(words, func(word string) bool {
+			inTitle = inTitle && strings.Contains(title, word)
+			return !strings.Contains(search, word)
+		})
+		if !matched {
+			continue
+		}
+		if inTitle && !m.threadSortRecent {
+			rows = slices.Insert(rows, titled, thread)
+			titled++
+			continue
+		}
+		rows = append(rows, thread)
+	}
+	return rows
 }

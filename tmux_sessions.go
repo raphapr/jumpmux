@@ -55,6 +55,9 @@ type sessionsFile struct {
 	DefaultScope any              `toml:"default_scope"`
 	NerdFont     any              `toml:"nerdfont"`
 	Preview      any              `toml:"preview"`
+	Columns      any              `toml:"columns"`
+	Agent        any              `toml:"agent"`
+	History      any              `toml:"history"`
 }
 
 type sessionsSection struct {

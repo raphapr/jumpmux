@@ -1,0 +1,519 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+const (
+	threadReplyLimit = 600
+	threadLineLimit  = 4 << 20
+)
+
+// threadRecord is what jumpmux keeps of one Pi session file. Size and Modified
+// tell when the file changed; Full means the whole file was read for the name,
+// the last reply, and the message count.
+type threadRecord struct {
+	Size     int64     `json:"size"`
+	Modified time.Time `json:"modified"`
+	ID       string    `json:"id"`
+	Cwd      string    `json:"cwd"`
+	Parent   string    `json:"parent,omitempty"`
+	Started  time.Time `json:"started"`
+	Name     string    `json:"name,omitempty"`
+	Prompt   string    `json:"prompt,omitempty"`
+	Reply    string    `json:"reply,omitempty"`
+	Model    string    `json:"model,omitempty"`
+	Messages int       `json:"messages,omitempty"`
+	Full     bool      `json:"full,omitempty"`
+	// Offset is how far the full read got, so a file that grew is read from there.
+	Offset int64 `json:"offset,omitempty"`
+	// search is the lowercase text a query is matched against.
+	search string
+}
+
+var threadIndex struct {
+	sync.Mutex
+	loaded   bool
+	records  map[string]threadRecord
+	indexing bool
+	dirty    bool
+}
+
+// piSessionsDir follows Pi: PI_CODING_AGENT_SESSION_DIR, else sessions under
+// the agent directory.
+func piSessionsDir() (string, error) {
+	if dir := os.Getenv("PI_CODING_AGENT_SESSION_DIR"); filepath.IsAbs(dir) {
+		return dir, nil
+	}
+	if dir := os.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(dir) {
+		return filepath.Join(dir, "sessions"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".pi", "agent", "sessions"), nil
+}
+
+func threadIndexPath() (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "jumpmux", "history.json"), nil
+}
+
+func loadThreadIndexLocked() {
+	if threadIndex.loaded {
+		return
+	}
+	threadIndex.loaded, threadIndex.records = true, map[string]threadRecord{}
+	if path, err := threadIndexPath(); err == nil {
+		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &threadIndex.records) != nil {
+			threadIndex.records = map[string]threadRecord{}
+		}
+	}
+}
+
+// saveThreadIndexLocked writes the index readable only by the user, since it
+// holds prompts and replies.
+func saveThreadIndexLocked() {
+	data, err := json.Marshal(threadIndex.records)
+	path, pathErr := threadIndexPath()
+	if err != nil || pathErr != nil || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+		return
+	}
+	_ = atomicWrite(path, data, 0o600)
+	threadIndex.dirty = false
+}
+
+// listThreads returns every Pi session, newest first. A new or changed file is
+// read at its start at once; the full read runs in the background, so indexing
+// reports true until the names, replies, and counts are complete.
+func listThreads() (threads []item, indexing bool, err error) {
+	dir, err := piSessionsDir()
+	if err != nil {
+		return nil, false, err
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*", "*.jsonl"))
+	if err != nil {
+		return nil, false, err
+	}
+	config, err := loadConfig()
+	if err != nil {
+		return nil, false, err
+	}
+	threadIndex.Lock()
+	loadThreadIndexLocked()
+	seen := make(map[string]bool, len(files))
+	var stale []string
+	for _, path := range files {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		seen[path] = true
+		record, ok := threadIndex.records[path]
+		if !ok || record.Size != info.Size() || !record.Modified.Equal(info.ModTime()) {
+			// A session file only grows, so a longer one continues from Offset.
+			if !ok || record.Offset == 0 || info.Size() < record.Size {
+				record = readThreadStart(path)
+			}
+			record.Size, record.Modified, record.Full = info.Size(), info.ModTime(), false
+			threadIndex.records[path], threadIndex.dirty = record, true
+		}
+		if !record.Full {
+			stale = append(stale, path)
+		}
+	}
+	for path := range threadIndex.records {
+		if !seen[path] {
+			delete(threadIndex.records, path)
+			threadIndex.dirty = true
+		}
+	}
+	if len(stale) > 0 && !threadIndex.indexing {
+		threadIndex.indexing = true
+		go indexThreads(stale)
+	}
+	indexing = threadIndex.indexing
+	threads = make([]item, 0, len(threadIndex.records))
+	for path, record := range threadIndex.records {
+		// history.exclude hides sessions by folder or title, such as scheduled bot runs.
+		if record.ID == "" || sessionExcluded(config.historyExclude, record.Cwd) || sessionExcluded(config.historyExclude, cmp.Or(record.Name, record.Prompt)) {
+			continue
+		}
+		threads = append(threads, threadItem(path, record))
+	}
+	if threadIndex.dirty && !threadIndex.indexing {
+		saveThreadIndexLocked()
+	}
+	threadIndex.Unlock()
+	slices.SortFunc(threads, func(a, b item) int {
+		if order := b.updated.Compare(a.updated); order != 0 {
+			return order
+		}
+		return strings.Compare(a.target, b.target)
+	})
+	return threads, indexing, nil
+}
+
+func threadItem(path string, record threadRecord) item {
+	title := record.Name
+	if title == "" {
+		title = record.Prompt
+	}
+	record.search = strings.ToLower(record.Name + "\n" + record.Prompt + "\n" + record.Reply + "\n" + record.Cwd)
+	return item{kind: "thread", target: path, cwd: record.Cwd, title: title, updated: record.Modified, agentSessionID: record.ID, thread: record}
+}
+
+// indexThreads reads the stale files in full, newest first, and saves as it
+// goes, so a dashboard closed midway keeps what was read.
+func indexThreads(paths []string) {
+	slices.Sort(paths)
+	slices.Reverse(paths)
+	for index, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		threadIndex.Lock()
+		base := threadIndex.records[path]
+		threadIndex.Unlock()
+		full := readThreadFull(path, base)
+		full.Size, full.Modified, full.Full = info.Size(), info.ModTime(), true
+		threadIndex.Lock()
+		threadIndex.records[path], threadIndex.dirty = full, true
+		if index%50 == 49 {
+			saveThreadIndexLocked()
+		}
+		threadIndex.Unlock()
+	}
+	threadIndex.Lock()
+	saveThreadIndexLocked()
+	threadIndex.indexing = false
+	threadIndex.Unlock()
+}
+
+type threadEntry struct {
+	Type          string    `json:"type"`
+	ID            string    `json:"id"`
+	Cwd           string    `json:"cwd"`
+	Timestamp     time.Time `json:"timestamp"`
+	ParentSession string    `json:"parentSession"`
+	Name          string    `json:"name"`
+	ModelID       string    `json:"modelId"`
+	Message       struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+// text joins the text parts of a message, leaving out thinking and tool calls.
+func (e threadEntry) text() string {
+	var text string
+	if json.Unmarshal(e.Message.Content, &text) == nil {
+		return text
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(e.Message.Content, &parts) != nil {
+		return ""
+	}
+	var texts []string
+	for _, part := range parts {
+		if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+// readThreadStart reads the header and the first prompt, which sit in the
+// first lines of a session file.
+func readThreadStart(path string) threadRecord {
+	var record threadRecord
+	file, err := os.Open(path)
+	if err != nil {
+		return record
+	}
+	defer func() { _ = file.Close() }()
+	reader := bufio.NewReader(io.LimitReader(file, 2<<20))
+	for range 64 {
+		line, err := reader.ReadBytes('\n')
+		record.apply(line)
+		if (record.Prompt != "" && record.ID != "") || err != nil {
+			break
+		}
+	}
+	record.Messages = 0
+	return record
+}
+
+// readThreadFull reads a session file line by line, from base.Offset when the
+// file grew since the last read. Only lines that can matter are decoded; tool
+// results, most of a file, are skipped by their start.
+func readThreadFull(path string, base threadRecord) threadRecord {
+	record := base
+	if record.Offset == 0 {
+		record = threadRecord{}
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return record
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := file.Seek(record.Offset, io.SeekStart); err != nil {
+		return base
+	}
+	reader := bufio.NewReaderSize(file, 256<<10)
+	var line []byte
+	var length int64
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		length += int64(len(chunk))
+		if len(line)+len(chunk) <= threadLineLimit {
+			line = append(line, chunk...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		// A last line without its newline is still being written; read it next time.
+		if err != nil {
+			break
+		}
+		record.apply(line)
+		record.Offset += length
+		line, length = line[:0], 0
+	}
+	return record
+}
+
+var (
+	threadUserRole      = []byte(`"message":{"role":"user"`)
+	threadAssistantRole = []byte(`"message":{"role":"assistant"`)
+	threadTextPart      = []byte(`"type":"text"`)
+)
+
+// apply folds one session line into the record.
+func (r *threadRecord) apply(line []byte) {
+	head := line[:min(len(line), 400)]
+	switch {
+	case bytes.HasPrefix(head, []byte(`{"type":"session`)), bytes.HasPrefix(head, []byte(`{"type":"model_change"`)):
+	case bytes.Contains(head, threadUserRole):
+		r.Messages++
+		if r.Prompt != "" {
+			return
+		}
+	case bytes.Contains(head, threadAssistantRole):
+		r.Messages++
+		// A reply with only thinking or tool calls is not where the work stopped.
+		if !bytes.Contains(line, threadTextPart) {
+			return
+		}
+	default:
+		return
+	}
+	var entry threadEntry
+	if json.Unmarshal(bytes.TrimSpace(line), &entry) != nil {
+		return
+	}
+	switch {
+	case entry.Type == "session":
+		r.ID, r.Cwd, r.Started, r.Parent = entry.ID, entry.Cwd, entry.Timestamp, entry.ParentSession
+	case entry.Type == "session_info":
+		r.Name = strings.TrimSpace(entry.Name)
+	case entry.Type == "model_change":
+		r.Model = entry.ModelID
+	case entry.Type == "message" && entry.Message.Role == "user" && r.Prompt == "":
+		r.Prompt = promptTitle(entry.text())
+	case entry.Type == "message" && entry.Message.Role == "assistant":
+		if reply := strings.Join(strings.Fields(entry.text()), " "); reply != "" {
+			r.Reply = ansi.Truncate(reply, threadReplyLimit, "…")
+		}
+	}
+}
+
+// attachLiveThreads marks the threads a live agent has open, so opening one
+// jumps to its pane and never starts a second copy.
+func attachLiveThreads(threads, agents []item) {
+	live := make(map[string]item, len(agents))
+	for _, agent := range agents {
+		if agent.agentSessionID != "" {
+			live[agent.agentSessionID] = agent
+		}
+	}
+	for index := range threads {
+		agent, ok := live[threads[index].agentSessionID]
+		if !ok {
+			continue
+		}
+		thread := &threads[index]
+		thread.status, thread.seen, thread.pane = agent.status, agent.seen, agent.pane
+		thread.muxSessionID, thread.muxSessionName, thread.muxWindowID = agent.muxSessionID, agent.muxSessionName, agent.muxWindowID
+		thread.muxWindowIndex, thread.muxWindowName, thread.paneIndex = agent.muxWindowIndex, agent.muxWindowName, agent.paneIndex
+		if agent.updated.After(thread.updated) {
+			thread.updated = agent.updated
+		}
+	}
+}
+
+// threadState names a thread's state in a word, so it reads without color.
+func threadState(thread item) string {
+	switch {
+	case thread.pane != "" && thread.status == "question":
+		return "ask"
+	case thread.pane != "":
+		return "live"
+	case thread.thread.Parent != "":
+		return "fork"
+	}
+	return "-"
+}
+
+// openThread jumps to the pane of a live thread. A closed one resumes in a new
+// window of its project's tmux session, or forks into a new session file.
+func openThread(thread item, fork bool) error {
+	agents, err := listLiveAgents()
+	if err != nil {
+		return err
+	}
+	// Read the live agents now: the row may be older than a pane that opened it.
+	if !fork {
+		for _, agent := range agents {
+			if agent.agentSessionID != "" && agent.agentSessionID == thread.agentSessionID {
+				return jumpTmuxPane(agent)
+			}
+		}
+	}
+	if _, err := os.Stat(thread.target); err != nil {
+		return errors.New("session file is gone; refresh to update")
+	}
+	if info, err := os.Stat(thread.cwd); err != nil || !info.IsDir() {
+		return fmt.Errorf("%s no longer exists; Pi resumes a session in its folder", compactHome(thread.cwd))
+	}
+	config, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	root := thread.cwd
+	if primary, err := primaryWorktree(thread.cwd); err == nil {
+		root = primary
+	}
+	launch := agentLaunch{}
+	if launch.sessionID, launch.session, err = projectSession(root); err != nil {
+		return err
+	}
+	flag := "--session"
+	if fork {
+		flag = "--fork"
+	}
+	id, err := writeAgentLaunch(thread.cwd, []string{config.agentCommand[0], flag, thread.target}, "", "", launch.session)
+	if err != nil {
+		return err
+	}
+	name := tmuxSessionName(ansi.Truncate(cmp.Or(strings.TrimSpace(safeText(thread.title)), "pi"), 24, ""))
+	args := append([]string{"new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}", "-t", launch.sessionID + ":", "-n", tmuxLiteral(name), "-c", tmuxLiteral(thread.cwd)}, agentPaneCommand(id)...)
+	output, err := tmuxOutput(args...)
+	if err != nil {
+		removeAgentLaunch(id)
+		return err
+	}
+	parts := strings.Split(strings.TrimSpace(output), "\t")
+	if len(parts) != 2 || !strings.HasPrefix(parts[0], "@") || !validTmuxPaneID(parts[1]) {
+		return errors.New("tmux returned an invalid window")
+	}
+	launch.windowID, launch.pane = parts[0], parts[1]
+	invalidateTmuxPaneCache()
+	return openAgentWindow(launch)
+}
+
+// threadResumeCommand is the command to resume a thread by hand.
+func threadResumeCommand(thread item) string {
+	id := thread.agentSessionID
+	return "cd " + compactHome(thread.cwd) + " && pi --session " + id[:min(len(id), 8)]
+}
+
+// findThread picks the thread whose session ID starts with id.
+func findThread(threads []item, id string) (item, error) {
+	var matches []item
+	for _, thread := range threads {
+		if id != "" && strings.HasPrefix(thread.agentSessionID, id) {
+			matches = append(matches, thread)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return item{}, fmt.Errorf("session %q not found", id)
+	case 1:
+		return matches[0], nil
+	}
+	return item{}, fmt.Errorf("session ID %q matches %d sessions; use more of the ID", id, len(matches))
+}
+
+// runThreadCommand implements jumpmux thread. list prints one line per Pi
+// session, newest first; open and fork take a session ID or a prefix of it.
+func runThreadCommand(args []string) error {
+	usage := errors.New("usage: jumpmux history <list [--json]|open <id>|fork <id>>")
+	if len(args) == 0 {
+		return usage
+	}
+	threads, _, err := listThreads()
+	if err != nil {
+		return err
+	}
+	if agents, err := listLiveAgents(); err == nil {
+		attachLiveThreads(threads, agents)
+	}
+	switch {
+	case args[0] == "list" && len(args) == 1:
+		for _, thread := range threads {
+			fmt.Printf("%-8s %-5s %-10s %s  %s\n", thread.agentSessionID[:min(len(thread.agentSessionID), 8)], threadState(thread), relativeAge(thread.updated), ansi.Truncate(cmp.Or(safeText(thread.title), "(no prompt yet)"), 60, "…"), safeText(compactHome(thread.cwd)))
+		}
+		return nil
+	case args[0] == "list" && len(args) == 2 && args[1] == "--json":
+		type entry struct {
+			ID       string    `json:"id"`
+			Name     string    `json:"name"`
+			Path     string    `json:"path"`
+			File     string    `json:"file"`
+			State    string    `json:"state"`
+			Updated  time.Time `json:"updated"`
+			Prompt   string    `json:"prompt,omitempty"`
+			Reply    string    `json:"last_reply,omitempty"`
+			Model    string    `json:"model,omitempty"`
+			Messages int       `json:"messages,omitempty"`
+			Parent   string    `json:"parent,omitempty"`
+			Pane     string    `json:"pane,omitempty"`
+		}
+		entries := make([]entry, 0, len(threads))
+		for _, thread := range threads {
+			record := thread.thread
+			entries = append(entries, entry{ID: record.ID, Name: thread.title, Path: thread.cwd, File: thread.target, State: threadState(thread), Updated: thread.updated, Prompt: record.Prompt, Reply: record.Reply, Model: record.Model, Messages: record.Messages, Parent: record.Parent, Pane: thread.pane})
+		}
+		return json.NewEncoder(os.Stdout).Encode(entries)
+	case (args[0] == "open" || args[0] == "fork") && len(args) == 2:
+		thread, err := findThread(threads, args[1])
+		if err != nil {
+			return err
+		}
+		return openThread(thread, args[0] == "fork")
+	}
+	return usage
+}

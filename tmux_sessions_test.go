@@ -562,7 +562,7 @@ func TestSessionTabSwitchClosesSearchAndPreservesQuery(t *testing.T) {
 	model.filterInputs[tabSessions].Focus()
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(dashboardModel)
-	if model.tab != tabAgents || model.filter || model.filterInputs[tabSessions].Focused() || model.filterInputs[tabSessions].Value() != "dev" {
+	if model.tab != tabThreads || model.filter || model.filterInputs[tabSessions].Focused() || model.filterInputs[tabSessions].Value() != "dev" {
 		t.Fatalf("search tab switch = tab %d, filter %v, focused %v, query %q", model.tab, model.filter, model.filterInputs[tabSessions].Focused(), model.filterInputs[tabSessions].Value())
 	}
 }

@@ -39,7 +39,7 @@ func TestMainHelpAndRemovedDashboardSelectors(t *testing.T) {
 		return command.CombinedOutput()
 	}
 	help, err := run("--help")
-	if err != nil || strings.Contains(string(help), "--session") || strings.Contains(string(help), "jumpmux <agents|worktrees|sessions>") || !strings.Contains(string(help), "--tab <agents|worktrees|sessions>") || !strings.Contains(string(help), "--yes for non-interactive use") {
+	if err != nil || strings.Contains(string(help), "--session") || strings.Contains(string(help), "jumpmux <agents|worktrees|sessions>") || !strings.Contains(string(help), "--tab <agents|worktrees|sessions|history>") || !strings.Contains(string(help), "--yes for non-interactive use") {
 		t.Fatalf("help = %q, %v", help, err)
 	}
 	for _, args := range []string{"agents", "worktrees", "sessions", "--session", "-s"} {
@@ -52,14 +52,14 @@ func TestMainHelpAndRemovedDashboardSelectors(t *testing.T) {
 
 func TestDashboardTab(t *testing.T) {
 	for name, want := range map[string]int{
-		"agents": tabAgents, "worktrees": tabWorktrees, "sessions": tabSessions,
+		"agents": tabAgents, "worktrees": tabWorktrees, "sessions": tabSessions, "history": tabThreads,
 	} {
 		got, err := dashboardTab(name)
 		if err != nil || got != want {
 			t.Fatalf("dashboardTab(%q) = %d, %v", name, got, err)
 		}
 	}
-	if _, err := dashboardTab("other"); err == nil || !strings.Contains(err.Error(), "agents, worktrees, or sessions") {
+	if _, err := dashboardTab("other"); err == nil || !strings.Contains(err.Error(), "agents, worktrees, sessions, or history") {
 		t.Fatalf("invalid tab error is not plural canonical: %v", err)
 	}
 }

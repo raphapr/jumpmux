@@ -91,6 +91,8 @@ type item struct {
 	// repo is a directory Git can list a worktree's repository from. Commands that
 	// need the repository run there, since a worktree's own directory may be gone.
 	repo string
+	// thread holds what the Threads tab shows of a Pi session file; target is the file.
+	thread threadRecord
 }
 
 type worktree struct {
@@ -157,8 +159,10 @@ func dashboardTab(name string) (int, error) {
 		return tabWorktrees, nil
 	case "sessions":
 		return tabSessions, nil
+	case "history":
+		return tabThreads, nil
 	default:
-		return 0, fmt.Errorf("invalid tab %q: want agents, worktrees, or sessions", name)
+		return 0, fmt.Errorf("invalid tab %q: want agents, worktrees, sessions, or history", name)
 	}
 }
 
@@ -171,7 +175,7 @@ func main() {
 	for index := 1; index < len(os.Args); index++ {
 		switch os.Args[index] {
 		case "-h", "--help":
-			fmt.Print("jumpmux — dashboard for Git worktrees, live Pi agents, and tmux sessions\n\nUsage:\n  jumpmux [-t|--tab <agents|worktrees|sessions>]\n  jumpmux agent <list|open> ...\n  jumpmux agent new <prompt> [--branch <name>] [--repo <path>] [--background]\n  jumpmux worktree add <branch> [--detach] [--json]\n  jumpmux worktree <list|open|diff|pr|remove|cleanup|rebase|merge> ...\n  jumpmux session <list|open|last|rename|remove> ...\n  jumpmux session clone <owner/repo>\n  jumpmux [--list|--version|setup]\n\nResource commands use singular nouns; --tab values use plural tab names. Destructive commands prompt for confirmation; append --yes for non-interactive use.\n")
+			fmt.Print("jumpmux — dashboard for Git worktrees, live Pi agents, tmux sessions, and Pi session history\n\nUsage:\n  jumpmux [-t|--tab <agents|worktrees|sessions|history>]\n  jumpmux agent <list|open> ...\n  jumpmux agent new <prompt> [--branch <name>] [--repo <path>] [--background]\n  jumpmux worktree add <branch> [--detach] [--json]\n  jumpmux worktree <list|open|diff|pr|remove|cleanup|rebase|merge> ...\n  jumpmux session <list|open|last|rename|remove> ...\n  jumpmux session clone <owner/repo>\n  jumpmux history <list|open|fork> ...\n  jumpmux [--list|--version|setup]\n\nResource commands use singular nouns; --tab values use plural tab names. Destructive commands prompt for confirmation; append --yes for non-interactive use.\n")
 			return
 		case "-t", "--tab":
 			flag := os.Args[index]
@@ -879,6 +883,8 @@ func jump(item item) error {
 		return openTmuxWorktree(item)
 	case "tmux-session":
 		return jumpTmuxSession(item)
+	case "thread":
+		return openThread(item, false)
 	default:
 		return fmt.Errorf("unknown item type %q", item.kind)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -21,6 +22,7 @@ type jumpmuxConfig struct {
 	agentCommand     []string
 	agentNameCommand []string
 	columns          [tabCount][]string
+	historyExclude   []*regexp.Regexp
 }
 
 // defaultColumns lists each table's columns in display order; Sessions has a fixed layout.
@@ -37,6 +39,11 @@ type configFile struct {
 	Sessions     any            `toml:"sessions"`
 	Agent        *agentConfig   `toml:"agent"`
 	Columns      *columnsConfig `toml:"columns"`
+	History      *historyConfig `toml:"history"`
+}
+
+type historyConfig struct {
+	Exclude []string `toml:"exclude"`
 }
 
 type columnsConfig struct {
@@ -53,11 +60,12 @@ type previewConfig struct {
 	Agents    *bool `toml:"agents"`
 	Worktrees *bool `toml:"worktrees"`
 	Sessions  *bool `toml:"sessions"`
+	History   *bool `toml:"history"`
 }
 
 func loadConfig() (jumpmuxConfig, error) {
 	config := jumpmuxConfig{
-		preview:          [tabCount]bool{true, true, true},
+		preview:          [tabCount]bool{true, true, true, true},
 		agentCommand:     defaultAgentCommand,
 		agentNameCommand: defaultAgentNameCommand,
 		columns:          defaultColumns,
@@ -101,7 +109,7 @@ func loadConfig() (jumpmuxConfig, error) {
 			if len(key) == 0 {
 				continue
 			}
-			if key[0] == "agent" || key[0] == "agents" || key[0] == "preview" || key[0] == "columns" {
+			if key[0] == "agent" || key[0] == "agents" || key[0] == "preview" || key[0] == "columns" || key[0] == "history" {
 				return config, fmt.Errorf("%s: %s uses unsupported %q", path, key[0], key[len(key)-1])
 			}
 			return config, fmt.Errorf("%s: uses unsupported %q", path, key[0])
@@ -124,10 +132,19 @@ func loadConfig() (jumpmuxConfig, error) {
 		config.nerdFont, config.hasNerdFont = *file.NerdFont, true
 	}
 	if file.Preview != nil {
-		for tab, enabled := range []*bool{file.Preview.Agents, file.Preview.Worktrees, file.Preview.Sessions} {
+		for tab, enabled := range []*bool{file.Preview.Agents, file.Preview.Worktrees, file.Preview.Sessions, file.Preview.History} {
 			if enabled != nil {
 				config.preview[tab] = *enabled
 			}
+		}
+	}
+	if file.History != nil {
+		for _, pattern := range file.History.Exclude {
+			compiled, err := regexp.Compile(pattern)
+			if err != nil {
+				return config, fmt.Errorf("%s: history.exclude has an invalid pattern %q: %w", path, pattern, err)
+			}
+			config.historyExclude = append(config.historyExclude, compiled)
 		}
 	}
 	if file.Columns != nil {

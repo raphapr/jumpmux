@@ -18,6 +18,8 @@ Open Pi panes with Project, Branch, Git, PR, Where, Status, Time, and Title colu
 <details>
 <summary><strong>Worktrees</strong></summary>
 
+Find any past Pi session in the History tab: search titles, first prompts, and last replies, then resume or fork it in its project's tmux session.
+
 View worktrees from the current repository with Project, Worktree, Git, PR, Mux, Age, and Agent columns.
 
 ![Worktrees tab showing repository status and Git history](docs/images/worktrees.png)

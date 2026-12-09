@@ -42,6 +42,8 @@ func contextCommand(args []string) (bool, error) {
 		return true, runAgentCommand(args[1:])
 	case "session":
 		return true, runSessionCommand(args[1:])
+	case "history":
+		return true, runThreadCommand(args[1:])
 	case "worktree":
 		cwd, err := os.Getwd()
 		if err != nil {
