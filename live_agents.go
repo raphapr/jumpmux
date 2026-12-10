@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -83,7 +84,7 @@ type tmuxPane struct {
 	PaneIndex      string
 }
 
-func setupPIExtension() (string, error) {
+func piExtensionPath() (string, error) {
 	base := os.Getenv("PI_CODING_AGENT_DIR")
 	if base == "" {
 		home, err := os.UserHomeDir()
@@ -92,7 +93,25 @@ func setupPIExtension() (string, error) {
 		}
 		base = filepath.Join(home, ".pi", "agent")
 	}
-	path := filepath.Join(base, "extensions", "jumpmux-status.ts")
+	return filepath.Join(base, "extensions", "jumpmux-status.ts"), nil
+}
+
+// piExtensionInstalled reports whether jumpmux setup has run. An unknown home
+// counts as installed, so the dashboard never blames setup for it.
+func piExtensionInstalled() bool {
+	path, err := piExtensionPath()
+	if err != nil {
+		return true
+	}
+	_, err = os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+func setupPIExtension() (string, error) {
+	path, err := piExtensionPath()
+	if err != nil {
+		return "", err
+	}
 	if err := atomicWrite(path, piExtension, 0o644); err != nil {
 		return "", err
 	}

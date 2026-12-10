@@ -93,6 +93,9 @@ var (
 )
 
 type dashboardModel struct {
+	// extensionMissing means jumpmux setup has not installed the Pi extension,
+	// so no agent can ever show; the empty Agents tab says how to fix it.
+	extensionMissing                                          bool
 	cwd                                                       string
 	now                                                       time.Time
 	tab, index                                                int
@@ -993,6 +996,7 @@ func newDashboardForLaunch(cwd, launchSessionID string) dashboardModel {
 	model.previewSize = loadPreviewSize()
 	applyColorScheme(model.scheme)
 	model.launchSessionID = launchSessionID
+	model.extensionMissing = !piExtensionInstalled()
 	return model
 }
 

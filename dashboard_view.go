@@ -18,7 +18,8 @@ import (
 func (m dashboardModel) View() string {
 	width, height := max(1, m.width), max(1, m.height)
 	if width < 40 || height < 10 {
-		message := fmt.Sprintf("jumpmux needs at least 40×10 (current %d×%d)", width, height)
+		// Short enough that the current size still shows in 40 columns.
+		message := fmt.Sprintf("Need 40×10, have %d×%d", width, height)
 		lines := []string{ansi.Truncate(message, width, "…")}
 		for len(lines) < height {
 			lines = append(lines, "")
@@ -280,7 +281,11 @@ func (m dashboardModel) renderTable(width int) string {
 			case tabWorktrees:
 				message += " Press a to add one."
 			default:
-				message += " Start Pi in tmux."
+				if m.extensionMissing {
+					message += " Run jumpmux setup, then start Pi in tmux."
+				} else {
+					message += " Start Pi in tmux."
+				}
 			}
 		}
 		lines = append(lines, mutedStyle.Render("  "+message))

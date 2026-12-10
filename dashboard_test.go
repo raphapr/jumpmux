@@ -1964,3 +1964,34 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 		t.Fatalf("narrowed scope not shown:\n%s", view)
 	}
 }
+
+func TestEmptyStatesSayHowToFixThem(t *testing.T) {
+	model := newDashboard("/repo")
+	model.width, model.height, model.tab, model.agentsLoaded, model.agents = 100, 20, tabAgents, true, nil
+	model.extensionMissing = true
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "Run jumpmux setup, then start Pi in tmux.") {
+		t.Fatalf("missing extension view:\n%s", view)
+	}
+	model.extensionMissing = false
+	if view := ansi.Strip(model.View()); strings.Contains(view, "jumpmux setup") || !strings.Contains(view, "Start Pi in tmux.") {
+		t.Fatalf("installed extension view:\n%s", view)
+	}
+	// The too-small message keeps the current size readable at 40 columns.
+	model.width, model.height = 40, 9
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "Need 40×10, have 40×9") {
+		t.Fatalf("too-small view:\n%s", view)
+	}
+}
+
+func TestPIExtensionInstalledFollowsSetup(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	if piExtensionInstalled() {
+		t.Fatal("extension reported before setup")
+	}
+	if _, err := setupPIExtension(); err != nil {
+		t.Fatal(err)
+	}
+	if !piExtensionInstalled() {
+		t.Fatal("extension not found after setup")
+	}
+}
