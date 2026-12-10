@@ -590,7 +590,9 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 		jumpKey = strconv.Itoa(number)
 	}
 	// An idle agent's row is dim, so the ones that work or need you stand out.
-	idle := m.tab == tabAgents && agentIdle(item)
+	// The agent you are in and the selected row stay readable: one is where you
+	// are, the other is what you are looking at.
+	idle := m.tab == tabAgents && agentIdle(item) && !item.current && index != m.index
 	agentStyle := textStyle
 	if idle {
 		agentStyle = mutedStyle

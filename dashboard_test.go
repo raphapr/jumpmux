@@ -1919,6 +1919,30 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 		t.Fatal("measuring columns drew a spinner")
 	}
 
+	// An idle row is dim, except the selected row and the agent you are in.
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(0) // termenv.TrueColor, so styles emit escape codes
+	columns = model.columns(120, model.rows())
+	dimTitle, brightTitle := paint(mutedStyle, cell(fitCell(idle.title, columns.tail), columns.tail)), paint(textStyle, cell(fitCell(idle.title, columns.tail), columns.tail))
+	if dimTitle == brightTitle {
+		t.Fatal("muted and normal text render the same; the test cannot tell them apart")
+	}
+	model.index = 0
+	if row := model.tableRow(idle, 3, 120, columns); !strings.Contains(row, dimTitle) {
+		t.Fatalf("idle row is not dim: %q", row)
+	}
+	current := idle
+	current.current = true
+	if row := model.tableRow(current, 3, 120, columns); !strings.Contains(row, brightTitle) {
+		t.Fatalf("current idle row is dim: %q", row)
+	}
+	model.index = 3
+	if row := model.tableRow(idle, 3, 120, columns); !strings.Contains(row, paint(withBackground(textStyle, &selectedColor), cell(fitCell(idle.title, columns.tail), columns.tail))) {
+		t.Fatalf("selected idle row is dim: %q", row)
+	}
+	model.index = 0
+	lipgloss.SetColorProfile(previousProfile)
+
 	// The header, preview bar, and footer say each thing once.
 	model.preview = previewData{target: working.target, title: "Preview: api", lines: []string{"output"}}
 	view := ansi.Strip(model.View())
