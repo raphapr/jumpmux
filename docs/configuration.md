@@ -17,7 +17,7 @@ history = true
 exclude = ['/\.orca/bots/']
 
 [columns]
-agents = ["number", "project", "branch", "git", "pr", "where", "status", "time", "title"]
+agents = ["number", "project", "branch", "git", "pr", "where", "status", "title"]
 worktrees = ["number", "project", "worktree", "git", "pr", "mux", "age", "agent"]
 
 [sessions]
@@ -39,7 +39,7 @@ name_command = ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--
 - `nerdfont` accepts `true` or `false` and defaults to `true`.
 - `[preview]` controls the preview panel independently for `agents`, `worktrees`, `sessions`, and `history`. Each defaults to `true`.
 - `[columns]` sets which columns the Agents and Worktrees tables show, in display order. The values above are the defaults. A column left out is hidden and gives its width to the other columns; a repeated column is ignored, and an empty list uses the defaults. An unknown name is an error. Hiding `number` keeps the `1`–`9` jump keys. `title` and `agent` take the width left over wherever they are placed; without them, the spare width stays at the end of the row. The Sessions table is fixed.
-  - Agents: `number`, `project`, `branch`, `git`, `pr`, `where`, `status`, `time`, `title`.
+  - Agents: `number`, `project`, `branch`, `git`, `pr`, `where`, `status`, `title`. The older `time` name is read as `status`, since Status now shows the time.
   - Worktrees: `number`, `project`, `worktree`, `git`, `pr`, `mux`, `age`, `agent`.
 - `history.exclude` hides Pi sessions from the [History](dashboard.md#history) tab and `jumpmux history list`. Each regular expression is matched against the session's folder and its title, so `'/\.orca/bots/'` hides scheduled bot runs. Default: none.
 - `sessions.exclude` accepts regular expressions. Use `^name$` for an exact match.

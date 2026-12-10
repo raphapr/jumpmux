@@ -27,7 +27,7 @@ type jumpmuxConfig struct {
 
 // defaultColumns lists each table's columns in display order; Sessions has a fixed layout.
 var defaultColumns = [tabCount][]string{
-	tabAgents:    {"number", "project", "branch", "git", "pr", "where", "status", "time", "title"},
+	tabAgents:    {"number", "project", "branch", "git", "pr", "where", "status", "title"},
 	tabWorktrees: {"number", "project", "worktree", "git", "pr", "mux", "age", "agent"},
 }
 
@@ -156,7 +156,18 @@ func loadConfig() (jumpmuxConfig, error) {
 			if setting.names == nil {
 				continue
 			}
-			columns, err := parseColumns(*setting.names, defaultColumns[setting.tab])
+			names := *setting.names
+			// The agent time is part of the status cell now. An older config that
+			// lists it keeps its place as status; parseColumns drops the repeat.
+			if setting.tab == tabAgents {
+				names = slices.Clone(names)
+				for index, name := range names {
+					if name == "time" {
+						names[index] = "status"
+					}
+				}
+			}
+			columns, err := parseColumns(names, defaultColumns[setting.tab])
 			if err != nil {
 				return config, fmt.Errorf("%s: columns.%s: %w", path, setting.key, err)
 			}

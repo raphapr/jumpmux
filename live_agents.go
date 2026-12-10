@@ -203,9 +203,10 @@ func listLiveAgents() ([]item, error) {
 			cwd = pane.Path
 		}
 		title := strings.TrimSpace(state.Title)
-		if title != "" {
-			title = "π - " + title
-		} else if title = sessionPromptTitle(state.SessionFile); title == "" {
+		if title == "" {
+			title = sessionPromptTitle(state.SessionFile)
+		}
+		if title == "" {
 			title = cmp.Or(
 				strings.TrimSpace(pane.Title),
 				strings.TrimSpace(pane.WindowName),

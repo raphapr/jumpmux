@@ -195,3 +195,28 @@ func TestColumnsConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentTimeColumnIsReadAsStatus(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, err := configPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configs written before the time moved into Status still list it.
+	if err := atomicWrite(path, []byte("[columns]\nagents = [\"status\", \"time\", \"title\"]\nworktrees = [\"worktree\", \"age\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := loadConfig()
+	if err != nil || strings.Join(config.columns[tabAgents], ",") != "status,title" || strings.Join(config.columns[tabWorktrees], ",") != "worktree,age" {
+		t.Fatalf("columns = %v, %v", config.columns, err)
+	}
+	// A layout that only listed the time keeps it, as Status in the same place.
+	for agents, want := range map[string]string{`["title", "time"]`: "title,status", `["time"]`: "status"} {
+		if err := atomicWrite(path, []byte("[columns]\nagents = "+agents+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if config, err = loadConfig(); err != nil || strings.Join(config.columns[tabAgents], ",") != want {
+			t.Fatalf("agents %s = %v, %v", agents, config.columns[tabAgents], err)
+		}
+	}
+}

@@ -157,7 +157,10 @@ func (m dashboardModel) tabLabels() [tabCount]string {
 	}
 	switch m.tab {
 	case tabAgents:
-		labels[tabAgents] = fmt.Sprintf("[Agents %d · %s]", len(m.agents), m.scope.displayLabel())
+		labels[tabAgents] = fmt.Sprintf("[Agents %d]", len(m.agents))
+		if m.scope == scopeSession {
+			labels[tabAgents] = fmt.Sprintf("[Agents %d · %s]", len(m.agents), m.scope.displayLabel())
+		}
 	case tabThreads:
 		// The footer names the filter and scope; the label adds only what is not the default.
 		label := fmt.Sprintf("History %d", len(m.threadRows()))
@@ -402,7 +405,7 @@ func (c *tableColumns) columnWidth(name string) *int {
 		return &c.where
 	case "status", "mux":
 		return &c.status
-	case "time", "age":
+	case "age":
 		return &c.elapsed
 	}
 	return &c.tail
@@ -430,17 +433,25 @@ func (m dashboardModel) hideColumns(c tableColumns) tableColumns {
 // first, then whole columns go, least identifying first. Where always stays.
 func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 	minTitle := max(20, width/3)
-	c := tableColumns{number: 2, project: 8, worktree: 7, where: 6, git: 5, pr: 4, status: 7, elapsed: 10}
+	c := tableColumns{number: 2, project: 8, worktree: 7, where: 6, status: 7}
+	fullWhere := c.where
 	for _, item := range rows {
 		gitItem := m.gitItem(item)
-		c.project = max(c.project, ansi.StringWidth(agentProject(item))+1)
-		c.worktree = max(c.worktree, ansi.StringWidth(agentBranch(gitItem))+1)
-		c.where = max(c.where, ansi.StringWidth(m.agentWhere(item))+1)
-		c.git = max(c.git, ansi.StringWidth(compactGitStatusText(gitItem, m.now))+1)
-		c.pr = max(c.pr, ansi.StringWidth(compactPRText(gitItem, m.now)))
+		c.project = max(c.project, ansi.StringWidth(agentProject(item))+2)
+		c.worktree = max(c.worktree, ansi.StringWidth(agentBranch(gitItem))+2)
+		c.where = max(c.where, ansi.StringWidth(m.agentWhere(item, true))+2)
+		fullWhere = max(fullWhere, ansi.StringWidth(m.agentWhere(item, false))+2)
+		c.status = max(c.status, agentStatusWidth(item, m.now)+2)
+		// Git and PR take room only while some agent has something to show there.
+		if text := agentGitText(gitItem, m.now); text != "" {
+			c.git = max(c.git, 4, ansi.StringWidth(text)+2)
+		}
+		if text := agentPRText(gitItem, m.now); text != "" {
+			c.pr = max(c.pr, 3, ansi.StringWidth(text)+2)
+		}
 	}
-	c.project, c.worktree, c.where = min(c.project, 16), min(c.worktree, 20), min(c.where, 16)
-	c.git, c.pr = min(c.git, 30), min(c.pr, 20)+1
+	c.project, c.worktree, c.where, fullWhere = min(c.project, 26), min(c.worktree, 26), min(c.where, 18), min(fullWhere, 18)
+	c.git, c.pr, c.status = min(c.git, 30), min(c.pr, 21), min(c.status, 10)
 	// Hidden columns take no room, so nothing visible is dropped for them.
 	for _, name := range defaultColumns[tabAgents] {
 		if !slices.Contains(m.columnOrder[tabAgents], name) {
@@ -451,24 +462,33 @@ func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
 		minTitle = 0
 	}
 	natural := c
-	for _, dropped := range []*int{nil, &natural.git, &natural.pr, &natural.worktree, &natural.elapsed, &natural.project} {
+	for level, dropped := range []*int{nil, &natural.git, &natural.pr, &natural.worktree, &natural.project} {
 		if dropped != nil {
 			*dropped = 0
 		}
+		// Without the Project column, Where names the session in full.
+		if natural.project == 0 {
+			natural.where = fullWhere
+		}
 		c = natural
+		// Git goes before the names are cut short; after that they may shrink further.
+		floor := 10
+		if level == 0 {
+			floor = 16
+		}
 		title := func() int {
-			return width - 2 - c.number - c.status - c.project - c.worktree - c.where - c.git - c.pr - c.elapsed
+			return width - 2 - c.number - c.status - c.project - c.worktree - c.where - c.git - c.pr
 		}
 	shrink:
 		for title() < minTitle {
 			switch {
 			case c.git > 14:
 				c.git--
-			case c.worktree > 10 && c.worktree >= c.project:
+			case c.worktree > floor && c.worktree >= c.project:
 				c.worktree--
-			case c.project > 10:
+			case c.project > floor:
 				c.project--
-			case c.where > 10:
+			case c.where > 8:
 				c.where--
 			default:
 				break shrink
@@ -569,6 +589,12 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 	if number := m.jumpNumber(item, index); number > 0 {
 		jumpKey = strconv.Itoa(number)
 	}
+	// An idle agent's row is dim, so the ones that work or need you stand out.
+	idle := m.tab == tabAgents && agentIdle(item)
+	agentStyle := textStyle
+	if idle {
+		agentStyle = mutedStyle
+	}
 	for _, name := range m.columnOrder[m.tab] {
 		size := *c.columnWidth(name)
 		if size == 0 {
@@ -578,33 +604,51 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 		case "number":
 			line += renderCell(keycapStyle, jumpKey, size, background)
 		case "git":
-			if m.tab == tabAgents {
-				line += compactGitStatusCell(gitItem, size, m.now, background)
-			} else {
+			if m.tab != tabAgents {
 				line += gitStatusCell(gitItem, size, m.now, background)
+			} else if agentGitText(gitItem, m.now) == "" {
+				line += renderCell(mutedStyle, "", size, background)
+			} else {
+				line += compactGitStatusCell(gitItem, size, m.now, background)
 			}
 		case "pr":
-			if m.tab == tabAgents {
-				line += compactPRCell(gitItem, size, m.now, background)
-			} else {
+			if m.tab != tabAgents {
 				line += prCell(gitItem, size, m.now, background)
+			} else if agentPRText(gitItem, m.now) == "" {
+				line += renderCell(mutedStyle, "", size, background)
+			} else {
+				line += compactPRCell(gitItem, size, m.now, background)
 			}
 		case "project":
 			if m.tab == tabAgents {
-				line += renderCell(textStyle, fitCell(agentProject(item), size), size, background)
+				line += renderCell(agentStyle, fitCell(agentProject(item), size), size, background)
 			} else {
 				line += renderCell(worktreeStyle, projectName(item.cwd), size, background)
 			}
 		case "branch":
-			line += dashCell(textStyle, fitCell(agentBranch(gitItem), size), size, background)
+			branch, style := agentBranch(gitItem), agentStyle
+			// The default branch is the usual case; a feature branch is what stands out.
+			switch branch {
+			case "-":
+				branch = ""
+			case "main", "master":
+				style = mutedStyle
+			}
+			line += renderCell(style, fitCell(branch, size), size, background)
 		case "where":
-			line += dashCell(infoStyle, fitWhere(m.agentWhere(item), size-1), size, background)
+			style := infoStyle
+			if idle {
+				style = mutedStyle
+			}
+			line += dashCell(style, fitWhere(m.agentWhere(item, c.project > 0), size-1), size, background)
 		case "status":
-			line += statusCell(item, size, m.now, background)
-		case "time":
-			line += elapsedCell(item.updated, size, m.now, background)
+			style := statusStyle(item, m.now)
+			if idle {
+				style = mutedStyle
+			}
+			line += renderCell(style, agentStatusText(item, m.now), size, background)
 		case "title":
-			line += renderCell(worktreeStyle, fitCell(item.title, size), size, background)
+			line += renderCell(agentStyle, fitCell(item.title, size), size, background)
 		case "worktree":
 			line += renderCell(worktreeStyle, m.displayWorktree(item), size, background)
 		case "mux":
@@ -624,7 +668,7 @@ func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) st
 
 var columnHeaders = map[string]string{
 	"number": "#", "project": "Project", "branch": "Branch", "worktree": "Worktree", "git": "Git", "pr": "PR",
-	"where": "Where", "status": "Status", "time": "Time", "title": "Title", "mux": "Mux", "age": "Age", "agent": "Agent",
+	"where": "Where", "status": "Status", "title": "Title", "mux": "Mux", "age": "Age", "agent": "Agent",
 }
 
 // sessionAgents lists the agents running in a live tmux session, in attention order.
@@ -651,14 +695,40 @@ func agentBranch(gitItem item) string {
 	return cmp.Or(safeText(gitItem.branch), "-")
 }
 
-// agentWhere is the tmux session:window, plus the pane index when agents share a window.
-func (m dashboardModel) agentWhere(agent item) string {
+// agentGitText and agentPRText are empty when there is nothing to report, so
+// the cell stays blank and an all-blank column is hidden.
+func agentGitText(gitItem item, now time.Time) string {
+	// Check first: formatting an unloaded state would draw a spinner nobody sees.
+	if !gitItem.gitLoaded {
+		return ""
+	}
+	if text := compactGitStatusText(gitItem, now); text != "-" {
+		return text
+	}
+	return ""
+}
+
+func agentPRText(gitItem item, now time.Time) string {
+	if gitItem.prNumber == 0 {
+		return ""
+	}
+	return compactPRText(gitItem, now)
+}
+
+// agentWhere is the tmux session:window, plus the pane index when agents share
+// a window. With short, a session named after the project shows as :window;
+// that is only clear while the Project column is on the row.
+func (m dashboardModel) agentWhere(agent item, short bool) string {
 	session, where := safeText(agent.muxSessionName), safeText(agent.muxWindowIndex)
 	if session == "" {
 		return "-"
 	}
 	if where == "" {
 		return session
+	}
+	// A session named after the project says nothing new; only the window does.
+	if short && session == tmuxSessionName(agentProject(agent)) {
+		session = ""
 	}
 	if agent.paneIndex != "" && slices.ContainsFunc(m.agents, func(other item) bool {
 		return other.target != agent.target && other.muxSessionName == agent.muxSessionName && other.muxWindowIndex == agent.muxWindowIndex
@@ -844,7 +914,7 @@ func (m dashboardModel) previewLabel(selected item, label string) string {
 	if selected.kind != "session" {
 		return label
 	}
-	label = "Preview: " + safeText(agentProject(selected))
+	label = safeText(agentProject(selected))
 	if branch := agentBranch(m.gitItem(selected)); branch != "-" {
 		label += " · " + branch
 	}
@@ -876,10 +946,6 @@ func (m dashboardModel) previewTitle(selected item, title string) string {
 		} else {
 			state = "discovered"
 		}
-	case "session":
-		if selected.status != "" {
-			state = selected.status
-		}
 	case "worktree":
 		if selected.gitLoaded {
 			state = "clean"
@@ -889,6 +955,14 @@ func (m dashboardModel) previewTitle(selected item, title string) string {
 		}
 	}
 	feedback := m.previewFollowLabel()
+	// An agent's row already shows its title and state, so the panel names only
+	// the project and branch.
+	if selected.kind == "session" {
+		if feedback != "" {
+			return title + " · " + feedback
+		}
+		return title
+	}
 	if feedback != "" {
 		return title + " · " + safeText(identity) + " · " + state + " · " + feedback
 	}
@@ -1418,15 +1492,27 @@ func (m dashboardModel) renderFooter(width int) string {
 		candidates = append(candidates, footerCommand("Tab", "Next"), footerCommand("Space", "Actions"))
 		return m.prioritizedFooterWithBase(width, candidates, []string{footerCommand("?", "Help"), footerCommand("^c", "Quit")})
 	}
+	if m.tab == tabAgents {
+		// A few hints for what you do to an agent; Help lists the rest.
+		candidates := []string{footerCommand("↵", "Open")}
+		for _, entry := range m.actionMenuEntries() {
+			// ↵ already shows Open; f stays in Help. Next and Seen show only when they apply.
+			if entry.action != menuOpen && entry.action != menuFetch {
+				candidates = append(candidates, footerCommand(entry.key, entry.footer))
+			}
+		}
+		if m.scope == scopeSession {
+			candidates = append(candidates, footerToggle("s", "Scope ("+m.scope.displayLabel()+")", true))
+		}
+		candidates = append(candidates, footerCommand("/", filterLabel))
+		return m.prioritizedFooter(width, candidates)
+	}
 	candidates := []string{footerCommand("↵", "Open")}
 	for _, entry := range m.actionMenuEntries() {
 		// ↵ already shows Open; o and f stay in Help and the action menu.
 		if entry.action != menuOpen && entry.action != menuFetch {
 			candidates = append(candidates, footerCommand(entry.key, entry.footer))
 		}
-	}
-	if m.tab == tabAgents {
-		candidates = append(candidates, footerToggle("s", "Scope ("+m.scope.displayLabel()+")", m.scope == scopeSession))
 	}
 	if m.tab == tabWorktrees {
 		candidates = append(candidates, footerToggle("s", "Scope ("+map[bool]string{true: "All", false: "Repo"}[m.worktreeScopeAll]+")", m.worktreeScopeAll))

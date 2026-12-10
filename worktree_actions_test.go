@@ -517,7 +517,8 @@ func TestDashboardWorktreeActionModes(t *testing.T) {
 	}
 	model.tab, model.err = 0, nil
 	footer = ansi.Strip(model.renderFooter(120))
-	if !strings.Contains(footer, "s Scope (All)") || !strings.Contains(footer, "t Theme") || strings.Contains(footer, "Refresh") {
+	// The agent footer keeps what you do to an agent; scope shows only when narrowed.
+	if strings.Contains(footer, "Scope") || strings.Contains(footer, "t Theme") || !strings.Contains(footer, "/ Filter") || !strings.Contains(footer, "? Help") || strings.Contains(footer, "Refresh") {
 		t.Fatalf("agent footer = %s", footer)
 	}
 }

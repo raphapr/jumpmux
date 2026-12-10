@@ -199,7 +199,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(agents) != 1 || agents[0].pane != "%7" || agents[0].status != "working" || agents[0].title != "π - Fix live tracking" || !agents[0].current || agents[0].muxWindowIndex != "2" || agents[0].paneIndex != "0" {
+	if len(agents) != 1 || agents[0].pane != "%7" || agents[0].status != "working" || agents[0].title != "Fix live tracking" || !agents[0].current || agents[0].muxWindowIndex != "2" || agents[0].paneIndex != "0" {
 		t.Fatalf("unexpected live agents: %#v", agents)
 	}
 	t.Setenv("TMUX_PANE", "%7")

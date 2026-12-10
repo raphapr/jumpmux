@@ -375,41 +375,6 @@ func compactGitStatusCell(item item, width int, now time.Time, background *lipgl
 	return statusSpansCell(gitStatusSpans(item, now, true), width, background)
 }
 
-func elapsedCell(value time.Time, width int, now time.Time, background *lipgloss.AdaptiveColor) string {
-	if value.IsZero() {
-		return renderCell(mutedStyle, "-", width, background)
-	}
-	base := elapsedStyle(now.Sub(value))
-	inactive := base.Faint(true)
-	parts := strings.Split(elapsedClock(value, now), ":")
-	if len(parts) != 3 {
-		return renderCell(inactive, strings.Join(parts, ":"), width, background)
-	}
-	hoursStyle, minutesStyle := base, base
-	if parts[0] == "00" {
-		hoursStyle = inactive
-	}
-	if parts[1] == "00" {
-		minutesStyle = inactive
-	}
-	rendered := paint(withBackground(hoursStyle, background), parts[0]) +
-		paint(withBackground(inactive, background), ":") +
-		paint(withBackground(minutesStyle, background), parts[1]) +
-		paint(withBackground(inactive, background), ":") +
-		paint(withBackground(base, background), parts[2])
-	return padANSIBackground(rendered, width, background)
-}
-
-func elapsedStyle(age time.Duration) lipgloss.Style {
-	if age < 5*time.Minute {
-		return successStyle
-	}
-	if age < time.Hour {
-		return warningStyle
-	}
-	return accentStyle.Faint(true)
-}
-
 func gitStatusView(item item) string {
 	spans := gitStatusSpans(item, time.Now(), false)
 	parts := make([]string, len(spans))
@@ -480,6 +445,65 @@ func statusText(item item, now time.Time) string {
 	return icon
 }
 
+// agentIdle reports an agent that finished and whose result was seen: nothing
+// there needs the user, so its row steps back.
+func agentIdle(agent item) bool {
+	return agent.status != "working" && agent.status != "question" && agent.seen
+}
+
+// agentStatusText is the Agents tab status: a mark for an agent that works,
+// asks, or finished unseen, then how long ago its state changed. An idle agent
+// has no mark, which also tells it apart without color.
+func agentStatusText(agent item, now time.Time) string {
+	return agentStatus(agent, now, func() string { return spinnerFrame(now) })
+}
+
+// agentStatusWidth measures the status without drawing a spinner, which would
+// keep the clock on its fast rate for a cell that may not be on screen.
+func agentStatusWidth(agent item, now time.Time) int {
+	return ansi.StringWidth(agentStatus(agent, now, func() string { return "⠋" }))
+}
+
+func agentStatus(agent item, now time.Time, frame func() string) string {
+	mark := ""
+	switch {
+	case agent.status == "working" && isStale(agent, now):
+		// An hour without a report is not work in progress; show it as stuck.
+		mark = dashboardIcon(staleAgentIcon, "old")
+	case agent.status == "working" && reducedMotion():
+		mark = dashboardIcon(workingIcon, "W")
+	case agent.status == "working":
+		mark = dashboardIcon("", "W ") + frame()
+	case agent.status == "question":
+		mark = dashboardIcon(questionIcon, "?")
+	case !agent.seen:
+		mark = dashboardIcon(unseenAgentIcon, "U")
+	}
+	age := shortAge(agent.updated, now)
+	if mark == "" || age == "" {
+		return mark + age
+	}
+	return mark + " " + age
+}
+
+// shortAge is a duration in its largest unit, as in 23s, 14h, or 9d. Only the
+// first minute changes every second.
+func shortAge(value, now time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	age := max(0, now.Sub(value))
+	switch {
+	case age < time.Minute:
+		return fmt.Sprintf("%ds", int(age.Seconds()))
+	case age < time.Hour:
+		return fmt.Sprintf("%dm", int(age.Minutes()))
+	case age < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(age.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(age.Hours()/24))
+}
+
 func statusStyle(item item, now time.Time) lipgloss.Style {
 	switch {
 	case item.status == "question":
@@ -491,10 +515,6 @@ func statusStyle(item item, now time.Time) lipgloss.Style {
 	default:
 		return successStyle
 	}
-}
-
-func statusCell(item item, width int, now time.Time, background *lipgloss.AdaptiveColor) string {
-	return renderCell(statusStyle(item, now), statusText(item, now), width, background)
 }
 
 func statusView(item item, now time.Time) string {
@@ -565,17 +585,6 @@ func spinnerFrame(now time.Time) string {
 		index += len(spinnerFrames)
 	}
 	return spinnerFrames[index]
-}
-
-func elapsedClock(value, now time.Time) string {
-	if value.IsZero() {
-		return "-"
-	}
-	d := now.Sub(value)
-	if d < 0 {
-		d = 0
-	}
-	return fmt.Sprintf("%02d:%02d:%02d", int(d.Hours()), int(d.Minutes())%60, int(d.Seconds())%60)
 }
 
 func colorDiff(line string) string {

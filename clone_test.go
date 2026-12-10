@@ -519,7 +519,7 @@ func TestAgentPreviewTitleMatchesTheRow(t *testing.T) {
 	inRepo := item{kind: "session", target: "%1", cwd: "/src/labs__worktrees/feat-x", title: "fix it"}
 	inHome := item{kind: "session", target: "%2", cwd: "/home/tester", title: "notes"}
 	model.agentGit[inRepo.cwd] = item{gitLoaded: true, branch: "feat/x"}
-	for agent, want := range map[*item]string{&inRepo: "Preview: labs · feat/x", &inHome: "Preview: ~"} {
+	for agent, want := range map[*item]string{&inRepo: "labs · feat/x", &inHome: "~"} {
 		if got := model.previewLabel(*agent, "Preview: feat-x"); got != want {
 			t.Errorf("previewLabel(%s) = %q, want %q", agent.cwd, got, want)
 		}

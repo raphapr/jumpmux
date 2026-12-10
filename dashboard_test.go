@@ -254,7 +254,7 @@ func TestDashboardLayout(t *testing.T) {
 
 	view := model.View()
 	plain := ansi.Strip(view)
-	for _, expected := range []string{"[Agents 2 · All] │ Worktrees 1", "# Project", "Status", "Time  ", "Title", "Branch", "Where", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), "Status", dashboardIcon(doneIcon, "D") + " " + dashboardIcon(unseenAgentIcon, "U"), "Time", "┌─ ▶ Preview: other · Selected agent", "↵ Open", "? Help"} {
+	for _, expected := range []string{"[Agents 2] │ Worktrees 1", "# Project", "Status", "Title", "Branch", "Where", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), dashboardIcon(unseenAgentIcon, "U") + " 0s", "┌─ ▶ other ", "↵ Open", "? Help"} {
 		if !strings.Contains(plain, expected) {
 			t.Fatalf("dashboard missing %q:\n%s", expected, plain)
 		}
@@ -410,9 +410,6 @@ func TestWorktreeAgentCellStatesAndPlainIcons(t *testing.T) {
 				t.Fatalf("Agent cell = %q, want %q", got, test.want)
 			}
 		})
-	}
-	if got := ansi.Strip(statusCell(item{status: "done", seen: true}, 12, now, nil)); got != "D           " {
-		t.Fatalf("agent seen status = %q", got)
 	}
 }
 
@@ -1433,12 +1430,13 @@ func TestDashboardFooterAndHeaderWidths(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 100, 20
 	model.agents = []item{{kind: "session", target: "one", cwd: "/repo"}}
-	hitboxes := model.tabHitboxes()
 	updated, _ := model.Update(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if updated.(dashboardModel).tab != 0 {
 		t.Fatal("blank header space switched tabs")
 	}
 	for tab := tabWorktrees; tab < tabCount; tab++ {
+		// Labels change width with the selected tab, so read the hitboxes again.
+		hitboxes := model.tabHitboxes()
 		updated, _ = model.Update(tea.MouseMsg{X: hitboxes[tab][0], Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 		model = updated.(dashboardModel)
 		if model.tab != tab {
@@ -1499,7 +1497,7 @@ func TestAgentsSharingAWorktreeAreDistinguishable(t *testing.T) {
 	model.agents = []item{first, second, unique}
 	// Agents sharing a window add the pane index; an agent alone in its window does not.
 	for index, want := range []string{"dev:2.0", "dev:2.1", "dev:3"} {
-		if got := model.agentWhere(model.agents[index]); got != want {
+		if got := model.agentWhere(model.agents[index], true); got != want {
 			t.Fatalf("agentWhere(%s) = %q, want %q", model.agents[index].target, got, want)
 		}
 	}
@@ -1601,12 +1599,13 @@ func TestAgentsOutsideTheLaunchSessionShowWhereTheyRun(t *testing.T) {
 		want  string
 	}{
 		{home, "renamed:2"},
-		{away, "labs:4"},
+		// A session named after the project shows only its window.
+		{away, ":4"},
 		{infra, "infrastructure-live:1"},
 		{item{target: "%9"}, "-"},
 		{item{target: "%9", muxSessionName: "dev"}, "dev"},
 	} {
-		if got := model.agentWhere(tc.agent); got != tc.want {
+		if got := model.agentWhere(tc.agent, true); got != tc.want {
 			t.Fatalf("agentWhere(%s) = %q, want %q", tc.agent.target, got, tc.want)
 		}
 	}
@@ -1619,13 +1618,13 @@ func TestAgentsOutsideTheLaunchSessionShowWhereTheyRun(t *testing.T) {
 
 	// Two agents in one window of another session are told apart by pane.
 	model.agents = []item{home, away, twin}
-	if got := model.agentWhere(twin); got != "labs:4.2" {
+	if got := model.agentWhere(twin, true); got != ":4.2" || model.agentWhere(twin, false) != "labs:4.2" {
 		t.Fatalf("colliding agent in another session = %q", got)
 	}
 	// Untrusted session names cannot inject terminal sequences.
 	unsafe := away
 	unsafe.muxSessionName = "x\x1b]52;c;evil\a"
-	if got := model.agentWhere(unsafe); strings.Contains(got, "\x1b") {
+	if got := model.agentWhere(unsafe, false); strings.Contains(got, "\x1b") {
 		t.Fatalf("where passed a control sequence: %q", got)
 	}
 
@@ -1660,7 +1659,7 @@ func TestAgentRowsLeadWithTheTitleAndKeepWhere(t *testing.T) {
 	inRepo := item{kind: "session", target: "%2", cwd: "/src/labs__worktrees/feat-x", title: "a long first prompt that needs more room than a narrow table has", muxSessionID: "$2", muxSessionName: "infrastructure-live", muxWindowIndex: "1"}
 	model := newDashboard("/repo")
 	model.agents = []item{inHome, inRepo}
-	model.agentGit[inRepo.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN"}
+	model.agentGit[inRepo.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN", dirty: true, added: 3}
 	model.agentGit[home] = item{gitLoaded: true}
 
 	if got := agentProject(inHome) + " " + agentProject(inRepo); got != "~ labs" {
@@ -1675,12 +1674,13 @@ func TestAgentRowsLeadWithTheTitleAndKeepWhere(t *testing.T) {
 		width           int
 		present, absent []string
 	}{
-		{140, []string{"# Project", "Status", "Title", "Branch", "Where", "Git", "PR", "Time"}, nil},
-		// Columns go least identifying first: Git, PR, Branch, Time, Project.
-		{80, []string{"Title", "Project", "Branch", "Where", "PR", "Time"}, []string{"Git"}},
-		{66, []string{"Title", "Project", "Where", "Time"}, []string{"Git", "PR", "Branch"}},
-		{56, []string{"Title", "Project", "Where"}, []string{"Git", "PR", "Branch", "Time"}},
-		{40, []string{"Title", "Where"}, []string{"Git", "PR", "Branch", "Time", "Project"}},
+		// The time is part of Status, so there is no Time column.
+		{140, []string{"# Project", "Status", "Title", "Branch", "Where", "Git", "PR"}, []string{"Time"}},
+		// Columns go least identifying first: Git, PR, Branch, Project.
+		{66, []string{"Title", "Project", "Branch", "Where", "PR"}, []string{"Git"}},
+		{56, []string{"Title", "Project", "Branch", "Where"}, []string{"Git", "PR"}},
+		{50, []string{"Title", "Project", "Where"}, []string{"Git", "PR", "Branch"}},
+		{40, []string{"Title", "Where"}, []string{"Git", "PR", "Branch", "Project"}},
 	} {
 		columns := model.columns(tc.width, model.rows())
 		header := ansi.Strip(model.tableHeader(tc.width, columns))
@@ -1802,12 +1802,12 @@ func TestConfiguredColumnsSetOrderAndVisibility(t *testing.T) {
 	if header, row = render(tabAgents, []string{"number", "project", "status"}, 100); !regexp.MustCompile(`^  # Project +Status$`).MatchString(header) || strings.Contains(row, "flaky") {
 		t.Fatalf("agent columns without title:\n%q\n%q", header, row)
 	}
-	// Hidden columns take no room: at 55 columns the defaults drop Branch, but
-	// without the number, Git, PR, and Time columns it fits.
-	if header, _ = render(tabAgents, defaultColumns[tabAgents], 55); strings.Contains(header, "Branch") {
-		t.Fatalf("default columns kept Branch at 55: %q", header)
+	// Hidden columns take no room: on a narrow row the defaults drop Branch, but
+	// without the number and PR columns it fits.
+	if header, _ = render(tabAgents, defaultColumns[tabAgents], 52); strings.Contains(header, "Branch") {
+		t.Fatalf("default columns kept Branch: %q", header)
 	}
-	if header, _ = render(tabAgents, []string{"project", "branch", "where", "status", "title"}, 55); !strings.Contains(header, "Branch") {
+	if header, _ = render(tabAgents, []string{"project", "branch", "where", "status", "title"}, 52); !strings.Contains(header, "Branch") {
 		t.Fatalf("hidden columns still took room: %q", header)
 	}
 
@@ -1816,5 +1816,127 @@ func TestConfiguredColumnsSetOrderAndVisibility(t *testing.T) {
 	}
 	if header, _ = render(tabWorktrees, defaultColumns[tabWorktrees], 100); !regexp.MustCompile(`^  # Project +Worktree +Git +PR +Mux +Age +Agent$`).MatchString(header) {
 		t.Fatalf("default worktree columns: %q", header)
+	}
+}
+
+func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
+	t.Setenv("HOME", "/home/tester")
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	working := item{kind: "session", target: "%1", cwd: "/src/api", title: "fix the build", status: "working", updated: now.Add(-23 * time.Second), muxSessionName: "api", muxWindowIndex: "1"}
+	asking := item{kind: "session", target: "%2", cwd: "/src/web", title: "which role?", status: "question", updated: now.Add(-130 * time.Second), muxSessionName: "scratch", muxWindowIndex: "3"}
+	unseen := item{kind: "session", target: "%3", cwd: "/src/docs", title: "done", status: "done", updated: now.Add(-15 * time.Minute)}
+	idle := item{kind: "session", target: "%4", cwd: "/src/old", title: "long ago", status: "done", seen: true, updated: now.Add(-9 * 24 * time.Hour), muxSessionName: "old", muxWindowIndex: "2"}
+
+	for agent, want := range map[*item]bool{&working: false, &asking: false, &unseen: false, &idle: true} {
+		if got := agentIdle(*agent); got != want {
+			t.Errorf("agentIdle(%s) = %t", agent.title, got)
+		}
+	}
+	// One cell holds the mark and the age; an idle agent has no mark.
+	for agent, want := range map[*item]string{&asking: dashboardIcon(questionIcon, "?") + " 2m", &unseen: dashboardIcon(unseenAgentIcon, "U") + " 15m", &idle: "9d"} {
+		if got := agentStatusText(*agent, now); got != want {
+			t.Errorf("agentStatusText(%s) = %q, want %q", agent.title, got, want)
+		}
+	}
+	if got := agentStatusText(working, now); !strings.HasSuffix(got, " 23s") || got == "23s" {
+		t.Errorf("working status = %q", got)
+	}
+	for age, want := range map[time.Duration]string{0: "0s", 59 * time.Second: "59s", 61 * time.Second: "1m", 3 * time.Hour: "3h", 40 * 24 * time.Hour: "40d"} {
+		if got := shortAge(now.Add(-age), now); got != want {
+			t.Errorf("shortAge(%s) = %q, want %q", age, got, want)
+		}
+	}
+	if got := shortAge(time.Time{}, now); got != "" {
+		t.Errorf("shortAge(zero) = %q", got)
+	}
+
+	model := newDashboard("/repo")
+	model.now, model.width, model.height, model.agentsLoaded = now, 120, 24, true
+	model.agents = []item{working, asking, unseen, idle}
+	for _, agent := range model.agents {
+		model.agentGit[agent.cwd] = item{gitLoaded: true, branch: "main"}
+	}
+	// With nothing to report, Git and PR take no room, and no cell holds a dash.
+	columns := model.columns(120, model.rows())
+	header := ansi.Strip(model.tableHeader(120, columns))
+	if strings.Contains(header, "Git") || strings.Contains(header, "PR") || strings.Contains(header, "Time") {
+		t.Fatalf("empty columns shown: %q", header)
+	}
+	row := ansi.Strip(model.tableRow(working, 0, 120, columns))
+	if strings.Contains(row, " - ") || !strings.Contains(row, " :1 ") || !strings.Contains(row, "main") {
+		t.Fatalf("working row = %q", row)
+	}
+	// A session with another name than the project is named in full.
+	if row = ansi.Strip(model.tableRow(asking, 1, 120, columns)); !strings.Contains(row, "scratch:3") {
+		t.Fatalf("asking row = %q", row)
+	}
+	// One agent with a PR brings the column back; the others stay blank.
+	model.agentGit[idle.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN", dirty: true, added: 2}
+	columns = model.columns(120, model.rows())
+	if header = ansi.Strip(model.tableHeader(120, columns)); !strings.Contains(header, "Git") || !strings.Contains(header, "PR") {
+		t.Fatalf("columns with content hidden: %q", header)
+	}
+	if row = ansi.Strip(model.tableRow(working, 0, 120, columns)); strings.Contains(row, " - ") || ansi.StringWidth(row) != 120 {
+		t.Fatalf("blank cells = %q", row)
+	}
+	if row = ansi.Strip(model.tableRow(idle, 3, 120, columns)); !strings.Contains(row, "#7") || !strings.Contains(row, "+2") {
+		t.Fatalf("idle row lost its Git or PR state: %q", row)
+	}
+
+	// Without the Project column, Where names the session in full: two agents
+	// in sessions named after their projects must not both read ":1".
+	for _, width := range []int{120, 40} {
+		model.columnOrder[tabAgents] = defaultColumns[tabAgents]
+		if width == 120 {
+			model.columnOrder[tabAgents] = []string{"where", "status", "title"}
+		}
+		columns = model.columns(width, model.rows())
+		if header = ansi.Strip(model.tableHeader(width, columns)); strings.Contains(header, "Project") {
+			t.Fatalf("Project still shown at %d: %q", width, header)
+		}
+		if row = ansi.Strip(model.tableRow(working, 0, width, columns)); !strings.Contains(row, "api:1") {
+			t.Fatalf("row at %d without Project = %q", width, row)
+		}
+	}
+	model.columnOrder[tabAgents] = defaultColumns[tabAgents]
+
+	// A working agent with no report for over an hour shows as stuck, without a
+	// spinner; reduced motion and plain mode still mark a working agent.
+	stuck := working
+	stuck.updated = now.Add(-2 * time.Hour)
+	if got := agentStatusText(stuck, now); got != dashboardIcon(staleAgentIcon, "old")+" 2h" {
+		t.Errorf("stuck status = %q", got)
+	}
+	t.Setenv("JUMPMUX_REDUCED_MOTION", "1")
+	if got := agentStatusText(working, now); got != dashboardIcon(workingIcon, "W")+" 23s" {
+		t.Errorf("reduced-motion status = %q", got)
+	}
+	t.Setenv("JUMPMUX_REDUCED_MOTION", "")
+	// Measuring a width draws no spinner, so the clock stays on its slow rate.
+	spinnerDrawn.Store(false)
+	model.columns(120, model.rows())
+	if spinnerDrawn.Load() {
+		t.Fatal("measuring columns drew a spinner")
+	}
+
+	// The header, preview bar, and footer say each thing once.
+	model.preview = previewData{target: working.target, title: "Preview: api", lines: []string{"output"}}
+	view := ansi.Strip(model.View())
+	for _, want := range []string{"[Agents 4]", "┌─ ▶ api · main ", "↵ Open", "/ Filter", "? Help"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("view missing %q:\n%s", want, view)
+		}
+	}
+	if !strings.Contains(view, "q Quit") {
+		t.Fatalf("footer shows no way out:\n%s", view)
+	}
+	for _, unwanted := range []string{"Preview:", "t Theme", "Space Actions", "Tab Worktrees", "Scope"} {
+		if strings.Contains(view, unwanted) {
+			t.Fatalf("view kept %q:\n%s", unwanted, view)
+		}
+	}
+	model.scope = scopeSession
+	if view = ansi.Strip(model.View()); !strings.Contains(view, "· Session]") || !strings.Contains(view, "Scope (Session)") {
+		t.Fatalf("narrowed scope not shown:\n%s", view)
 	}
 }

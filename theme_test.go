@@ -217,38 +217,18 @@ func TestPlainIconFallback(t *testing.T) {
 	}
 }
 
-func TestElapsedTimeStyle(t *testing.T) {
-	if got, want := elapsedStyle(4*time.Minute).Render("x"), successStyle.Render("x"); got != want {
-		t.Fatalf("recent elapsed style = %q, want %q", got, want)
-	}
-	if got, want := elapsedStyle(30*time.Minute).Render("x"), warningStyle.Render("x"); got != want {
-		t.Fatalf("warm elapsed style = %q, want %q", got, want)
-	}
-	if got, want := elapsedStyle(time.Hour).Render("x"), accentStyle.Faint(true).Render("x"); got != want {
-		t.Fatalf("old elapsed style = %q, want %q", got, want)
-	}
-	now := time.Unix(1000, 0)
-	cell := elapsedCell(now.Add(-71*time.Second), 10, now, nil)
-	if inactive := successStyle.Faint(true).Render("00"); !strings.Contains(cell, inactive) {
-		t.Fatalf("zero clock units are not dimmed: %q", cell)
-	}
-	if got := elapsedClock(now.Add(-101*time.Hour), now); got != "101:00:00" {
-		t.Fatalf("long elapsed clock = %q", got)
-	}
-}
-
 func TestClockTickUpdatesElapsedTime(t *testing.T) {
 	started := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 	model := newDashboard("/repo")
 	model.width, model.height = 100, 30
 	model.now = started.Add(5 * time.Second)
 	model.agents = []item{{kind: "session", target: "agent", cwd: "/repo", updated: started}}
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "00:00:05") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, " 5s ") {
 		t.Fatalf("initial elapsed time missing:\n%s", view)
 	}
 	updated, cmd := model.Update(clockMsg(started.Add(6 * time.Second)))
 	got := updated.(dashboardModel)
-	if view := ansi.Strip(got.View()); !strings.Contains(view, "00:00:06") || cmd == nil {
+	if view := ansi.Strip(got.View()); !strings.Contains(view, " 6s ") || cmd == nil {
 		t.Fatalf("clock tick did not advance elapsed time:\n%s", view)
 	}
 }
