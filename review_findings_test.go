@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -211,7 +213,7 @@ func TestTreeViewPersistsAcrossRuns(t *testing.T) {
 	model.restoreSelection("%2")
 	model = press(t, model, "h", "f", "f", "v", "d", "v", "r", "v", "b")
 	next := newDashboardForLaunch("/src/api", "")
-	if !next.treeBoard || !next.treeComfy || next.treeLens != lensActive || !next.worktreeScopeAll || !next.treeClosed["group:web"] {
+	if !next.treeBoard || !next.treeComfy || next.treeLens != lensActive || !next.worktreeScopeAll || !next.treeClosed[foldWeb] {
 		t.Fatalf("next run: board %v, comfortable %v, filter %v, all repos %v, folds %v", next.treeBoard, next.treeComfy, next.treeLens, next.worktreeScopeAll, next.treeClosed)
 	}
 	// The restored filter is named, so a short board is explained.
@@ -250,6 +252,141 @@ func TestAgentGitAndPullRequestsLoadApart(t *testing.T) {
 	updated, _ = model.Update(agentGitMsg{{cwd: agent.cwd, branch: "feature", gitLoaded: true}})
 	if got := updated.(dashboardModel).gitItem(agent); got.prNumber != 23 {
 		t.Fatalf("Git-only result dropped the PR: %#v", got)
+	}
+}
+
+// A PR result carries a Git snapshot taken before a slow gh call: it adds its
+// PR to newer Git details, and a result for a branch left since is dropped.
+func TestLatePullRequestKeepsNewerGit(t *testing.T) {
+	model := newDashboard("/current-repo")
+	agent := item{kind: "session", target: "%7", cwd: "/other-repo"}
+	updated, _ := model.Update(dashboardDataMsg(dashboardData{agents: []item{agent}}))
+	model = updated.(dashboardModel)
+	updated, _ = model.Update(agentGitMsg{{cwd: agent.cwd, branch: "feature", gitLoaded: true, added: 9, dirty: true}})
+	model = updated.(dashboardModel)
+	updated, _ = model.Update(agentPRMsg{{cwd: agent.cwd, branch: "feature", gitLoaded: true, added: 1, prLoaded: true, prNumber: 23, prState: "OPEN"}})
+	model = updated.(dashboardModel)
+	if got := model.gitItem(agent); got.added != 9 || !got.dirty || got.prNumber != 23 {
+		t.Fatalf("PR result undid newer Git details or lost its PR: %#v", got)
+	}
+	updated, _ = model.Update(agentGitMsg{{cwd: agent.cwd, branch: "other", gitLoaded: true}})
+	model = updated.(dashboardModel)
+	updated, _ = model.Update(agentPRMsg{{cwd: agent.cwd, branch: "feature", gitLoaded: true, prLoaded: true, prNumber: 23, prState: "OPEN"}})
+	if got := updated.(dashboardModel).gitItem(agent); got.branch != "other" || got.prNumber == 23 {
+		t.Fatalf("PR of the old branch came back: %#v", got)
+	}
+}
+
+// Space does nothing in the diff view, which would draw over the card and its
+// confirmation: Space, x, Enter must not close the agent unseen.
+func TestSpaceInDiffViewOpensNothing(t *testing.T) {
+	model := treeModel()
+	model.restoreSelection("%1")
+	model.diff = true
+	model = press(t, model, " ", "x")
+	if model.actionMenu || model.action != actionNone {
+		t.Fatalf("diff view opened menu %v, action %v", model.actionMenu, model.action)
+	}
+}
+
+// z needs every project in view; on the board or under a filter or search it
+// keeps the saved folds and says why.
+func TestFoldAllKeepsFoldsItCannotSee(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	saved := map[string]bool{foldAPI: true, foldWeb: true}
+	for name, setup := range map[string]func(*dashboardModel){
+		"board":  func(m *dashboardModel) { m.treeBoard = true },
+		"filter": func(m *dashboardModel) { m.treeLens = lensNeeds },
+		"search": func(m *dashboardModel) { m.query = "cache" },
+	} {
+		model := treeModel()
+		model.treeClosed = maps.Clone(saved)
+		setup(&model)
+		updated, _ := model.executeViewAction(menuFoldAll)
+		model = updated.(dashboardModel)
+		if !maps.Equal(model.treeClosed, saved) || !strings.Contains(model.notice, "clear the filter") {
+			t.Fatalf("%s: folds %v, notice %q", name, model.treeClosed, model.notice)
+		}
+	}
+}
+
+// The review belongs to the Pi session that was shown, not only to its pane.
+func TestReviewRefusesASwitchedPiSession(t *testing.T) {
+	model := treeModel()
+	model.restoreSelection("%1")
+	updated, _ := model.executeAction(menuDiff)
+	model = updated.(dashboardModel)
+	if model.reviewSession != "s1" {
+		t.Fatalf("review session = %q, want s1", model.reviewSession)
+	}
+	model.reviewComments = []reviewComment{{file: "a.go", line: 1, text: "why"}}
+	// The same pane now runs another Pi session.
+	model.agents[0].agentSessionID = "s9"
+	model.allAgents = model.agents
+	for index := range model.worktrees {
+		model.worktrees[index].agents = nil
+	}
+	attachAgentsToWorktrees(model.worktrees, model.allAgents)
+	if selected, _ := model.selected(); selected.target != "%1" || selected.agentSessionID != "s9" {
+		t.Fatalf("selected %q in session %q", selected.target, selected.agentSessionID)
+	}
+	updated, command := model.sendReview()
+	if got := updated.(dashboardModel); command != nil || got.err == nil || !strings.Contains(got.err.Error(), "another Pi session") || len(got.reviewComments) != 1 {
+		t.Fatalf("sent to a switched session: err %v, command %v", got.err, command != nil)
+	}
+}
+
+// A session ID read from a file reaches the screen without control characters.
+func TestShortSessionIDIsSafe(t *testing.T) {
+	if got := threadShortID(item{agentSessionID: "\x1b]0;x\x07abcdef"}); strings.ContainsAny(got, "\x1b\x07") || ansi.StringWidth(got) > 8 {
+		t.Fatalf("short ID = %q", got)
+	}
+	if got := threadShortID(item{agentSessionID: "0123456789"}); got != "01234567" {
+		t.Fatalf("short ID = %q, want the first 8 characters", got)
+	}
+}
+
+// A folded project with only worktrees offers open, not jump, as Enter does.
+func TestFoldedWorktreeProjectOffersOpen(t *testing.T) {
+	model := treeModel()
+	model.agents, model.allAgents = nil, nil
+	for index := range model.worktrees {
+		model.worktrees[index].agents = nil
+	}
+	model.treeClosed = map[string]bool{foldAPI: true}
+	model.restoreSelection(foldAPI)
+	if selected, _ := model.selected(); selected.kind != treeGroupKind {
+		t.Fatalf("selected %q, want the folded project", selected.target)
+	}
+	hints := ansi.Strip(strings.Join(model.rowHints(), " "))
+	if !strings.Contains(hints, "open") || strings.Contains(hints, "jump") {
+		t.Fatalf("hints = %q", hints)
+	}
+	for _, entry := range model.actionMenuEntries() {
+		if entry.action == menuOpen && entry.label != "open project" {
+			t.Fatalf("card says %q", entry.label)
+		}
+	}
+}
+
+// The "+N more" line stands for no row, so a click there selects nothing.
+func TestOverflowLineIsNotARow(t *testing.T) {
+	model := treeModel()
+	model.agents, model.allAgents = nil, nil
+	model.worktrees = nil
+	for index := range 30 {
+		model.worktrees = append(model.worktrees, item{kind: "worktree", target: fmt.Sprintf("/src/api__worktrees/b%02d", index), cwd: fmt.Sprintf("/src/api__worktrees/b%02d", index), repo: "/src/api", branch: fmt.Sprintf("b%02d", index)})
+	}
+	model.height = 14
+	height := model.tableHeight()
+	if last := treeLines(model, 120)[height-1]; !strings.Contains(last, "more") {
+		t.Fatalf("last line = %q, want the overflow count", last)
+	}
+	if index := model.treeRowAt(10, height-1); index != -1 {
+		t.Fatalf("click on +N more selected row %d", index)
+	}
+	if index := model.treeRowAt(10, height-2); index < 0 {
+		t.Fatal("the line above +N more is not a row")
 	}
 }
 
@@ -503,6 +640,111 @@ func TestNoticeClearsAfterAMoment(t *testing.T) {
 		updated, _ := model.Update(clockMsg(start.Add(step.after)))
 		if shown := updated.(dashboardModel).notice != ""; shown != step.shown {
 			t.Fatalf("after %v notice shown = %v, want %v", step.after, shown, step.shown)
+		}
+	}
+}
+
+// Text for an agent goes to tmux on stdin, never in a command's arguments,
+// and the buffer it passes through is deleted, also when pasting fails.
+func TestTypeIntoPaneKeepsTextOutOfArguments(t *testing.T) {
+	bin, log := t.TempDir(), filepath.Join(t.TempDir(), "tmux.log")
+	script := "#!/bin/sh\necho \"$*\" >>\"$TMUX_LOG\"\ncase \"$1\" in\n load-buffer) echo \"stdin: $(cat)\" >>\"$TMUX_LOG\" ;;\n paste-buffer) test -z \"$TMUX_FAIL\" || exit 1 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX_LOG", log)
+	secret := "fix the token leak in auth.go"
+	if err := typeIntoPane("%7", secret); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(log)
+	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
+	buffer := fmt.Sprintf("jumpmux-%d-7", os.Getpid())
+	want := []string{"load-buffer -b " + buffer + " -", "stdin: " + secret, "paste-buffer -d -b " + buffer + " -t %7"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("tmux calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
+	}
+	_ = os.Remove(log)
+	t.Setenv("TMUX_FAIL", "1")
+	if err := typeIntoPane("%7", secret); err == nil {
+		t.Fatal("a failed paste reported success")
+	}
+	if data, _ := os.ReadFile(log); !strings.Contains(string(data), "delete-buffer -b "+buffer) {
+		t.Fatalf("a failed paste left the buffer:\n%s", data)
+	}
+}
+
+// Projects are told apart by root folder: two checkouts whose folder and
+// parent share names get their whole paths as labels and fold one at a time.
+func TestSameLabelProjectsFoldApart(t *testing.T) {
+	model := treeModel()
+	model.agents = []item{
+		{kind: "session", target: "%5", pane: "%5", cwd: "/one/team/api", title: "first", status: "working"},
+		{kind: "session", target: "%6", pane: "%6", cwd: "/two/team/api", title: "second", status: "working"},
+	}
+	model.allAgents, model.worktrees = model.agents, nil
+	labels := map[string]bool{}
+	for _, row := range model.rows() {
+		labels[row.group] = true
+	}
+	if len(labels) != 2 || !labels["/one/team/api"] || !labels["/two/team/api"] {
+		t.Fatalf("labels = %v", labels)
+	}
+	model.restoreSelection("%5")
+	model = press(t, model, "h")
+	if got := rowTargets(model.rows()); got != foldTarget("/one/team/api")+" %6" {
+		t.Fatalf("folding one project gave %q", got)
+	}
+}
+
+// A removed line names the old file, and Git's quoted and space-ended names
+// read as plain paths.
+func TestDiffLineRefReadsRenamesAndQuotedNames(t *testing.T) {
+	lines := []string{
+		`diff --git "a/caf\303\251.go" "b/renamed \303\251.go"`,
+		`--- "a/caf\303\251.go"`,
+		"+++ \"b/renamed \\303\\251.go\"\t",
+		"@@ -1,2 +1,1 @@",
+		" a",
+		"-b",
+		"diff --git a/my file.go b/my file.go",
+		"--- a/my file.go\t",
+		"+++ b/my file.go\t",
+		"@@ -1 +1 @@",
+		"+y",
+	}
+	for index, want := range map[int]string{4: "renamed é.go:1", 5: "café.go:2", 10: "my file.go:1"} {
+		file, line, _, ok := diffLineRef(lines, index)
+		if got := fmt.Sprintf("%s:%d", file, line); !ok || got != want {
+			t.Fatalf("line %d = %q (%v), want %q", index, got, ok, want)
+		}
+	}
+}
+
+// A record indexed before Tokens and Provider existed is read again once, so
+// its context size shows without waiting for the session to change.
+func TestOldIndexRecordsAreReadAgain(t *testing.T) {
+	sessions := resetThreadIndex(t)
+	path := writeThread(t, sessions, "cccc3333-0000", "/src/api",
+		`{"type":"model_change","id":"m","provider":"anthropic","modelId":"model-one"}`,
+		threadMessage("user", "measure it"),
+		`{"type":"message","id":"r","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"totalTokens":4242}}}`,
+	)
+	waitForThreadIndex(t)
+	threadIndex.Lock()
+	old := threadIndex.records[path]
+	if old.Tokens != 4242 || old.Provider != "anthropic" || old.Schema != threadSchema {
+		threadIndex.Unlock()
+		t.Fatalf("fresh record: tokens %d, provider %q, schema %d", old.Tokens, old.Provider, old.Schema)
+	}
+	// As written by a version without the fields: same file, nothing to re-read by size.
+	old.Tokens, old.Provider, old.Schema = 0, "", 0
+	threadIndex.records[path] = old
+	threadIndex.Unlock()
+	for _, thread := range waitForThreadIndex(t) {
+		if thread.target == path && (thread.thread.Tokens != 4242 || thread.thread.Provider != "anthropic") {
+			t.Fatalf("old record not read again: tokens %d, provider %q", thread.thread.Tokens, thread.thread.Provider)
 		}
 	}
 }

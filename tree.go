@@ -93,8 +93,8 @@ func (m dashboardModel) treeRows() []item {
 		inScope[agent.target] = true
 	}
 	type group struct {
-		base, name, dir string
-		rows            []item
+		key, base, name, dir string
+		rows                 []item
 	}
 	var groups []*group
 	byKey := map[string]*group{}
@@ -103,7 +103,7 @@ func (m dashboardModel) treeRows() []item {
 	add := func(key, name, dir string, row item) {
 		entry := byKey[key]
 		if entry == nil {
-			entry = &group{base: name, name: name, dir: dir}
+			entry = &group{key: key, base: name, name: name, dir: dir}
 			byKey[key] = entry
 			groups = append(groups, entry)
 		}
@@ -135,10 +135,20 @@ func (m dashboardModel) treeRows() []item {
 	}
 	for _, entry := range groups {
 		if names[entry.base] > 1 {
-			entry.name = filepath.Base(filepath.Dir(projectRoot(entry.dir))) + "/" + entry.base
+			entry.name = filepath.Base(filepath.Dir(entry.key)) + "/" + entry.base
+		}
+	}
+	// When parents share a name too, only the whole folder tells them apart.
+	labels := map[string]int{}
+	for _, entry := range groups {
+		labels[entry.name]++
+	}
+	for _, entry := range groups {
+		if labels[entry.name] > 1 {
+			entry.name = compactHome(entry.key)
 		}
 		for index := range entry.rows {
-			entry.rows[index].group = entry.name
+			entry.rows[index].group, entry.rows[index].groupKey = entry.name, entry.key
 		}
 	}
 	current := projectName(m.cwd)
@@ -156,7 +166,7 @@ func (m dashboardModel) treeRows() []item {
 		if len(leaves) == 0 {
 			continue
 		}
-		fold := item{kind: treeGroupKind, target: treeGroupKind + ":" + entry.name, title: entry.name, cwd: entry.dir, group: entry.name}
+		fold := item{kind: treeGroupKind, target: foldTarget(entry.key), title: entry.name, cwd: entry.dir, group: entry.name, groupKey: entry.key}
 		if m.treeClosed[fold.target] && !filtered {
 			// agents holds the project's rows, most urgent first.
 			fold.agents = slices.Clone(entry.rows)
@@ -168,6 +178,10 @@ func (m dashboardModel) treeRows() []item {
 	}
 	return rows
 }
+
+// foldTarget names a project's folded row by its root folder, so two projects
+// with the same label fold apart and a label change keeps the fold.
+func foldTarget(key string) string { return treeGroupKind + ":" + key }
 
 // treeFilter keeps the rows the agent filter and the / search match; project
 // names a row's project for the search.
@@ -311,6 +325,15 @@ func (m dashboardModel) treeRowAt(x, line int) int {
 		}
 		return -1
 	}
+	// As renderTree does: when rows remain below the screen, the last line
+	// shows "+N more" and stands for no row.
+	height, shown, next := max(1, m.tableHeight()), 0, m.treeRowStart()
+	for ; next < len(rows) && shown < height; next++ {
+		shown += m.treeRowHeight(rows[next])
+	}
+	if next < len(rows) && line == height-1 {
+		return -1
+	}
 	for index := m.treeRowStart(); index < len(rows); index++ {
 		if line -= m.treeRowHeight(rows[index]); line < 0 {
 			return index
@@ -445,8 +468,8 @@ func (m dashboardModel) renderTree(width, height int) []string {
 		index := start
 		for ; index < len(rows) && len(lines) < height; index++ {
 			// The top line names its project even when scrolled past the first row.
-			first := index == start || rows[index-1].group != rows[index].group
-			last := index == len(rows)-1 || rows[index+1].group != rows[index].group
+			first := index == start || rows[index-1].groupKey != rows[index].groupKey
+			last := index == len(rows)-1 || rows[index+1].groupKey != rows[index].groupKey
 			lines = append(lines, m.ledgerRow(rows[index], index, first, last, width, c)...)
 		}
 		lines = lines[:min(len(lines), height)]
@@ -521,10 +544,10 @@ func withoutAgents(worktree item) item {
 	return worktree
 }
 
-// firstInGroup is the target of a project's first row.
-func (m dashboardModel) firstInGroup(project string) string {
+// firstInGroup is the target of the first row of the project with this key.
+func (m dashboardModel) firstInGroup(key string) string {
 	for _, row := range m.rows() {
-		if row.group == project {
+		if row.groupKey == key {
 			return row.target
 		}
 	}

@@ -39,6 +39,13 @@ func treeModel() dashboardModel {
 	return model
 }
 
+// Folded rows are named by project root: the test projects api, web, and me.
+const (
+	foldAPI = treeGroupKind + ":/src/api"
+	foldWeb = treeGroupKind + ":/src/web"
+	foldMe  = treeGroupKind + ":/work/me"
+)
+
 func rowTargets(rows []item) string {
 	targets := make([]string, len(rows))
 	for index, row := range rows {
@@ -85,13 +92,13 @@ func TestTreeGroupsRowsByProjectAndFolds(t *testing.T) {
 	model.index = 1
 	updated, _ := model.Update(keyPress("left"))
 	model = updated.(dashboardModel)
-	if got := rowTargets(model.rows()); got != "group:api %3 %2" || model.selectedTarget() != "group:api" {
+	if got := rowTargets(model.rows()); got != foldAPI+" %3 %2" || model.selectedTarget() != foldAPI {
 		t.Fatalf("folded rows = %q, selected %q", got, model.selectedTarget())
 	}
 	if fold := model.rows()[0]; fold.kind != treeGroupKind || rowTargets(fold.agents) != "%1 /src/api" || fold.cwd != "/src/api" {
 		t.Fatalf("folded project row = %#v", fold)
 	}
-	if folded := loadSettings().Folded; !slices.Equal(folded, []string{"group:api"}) {
+	if folded := loadSettings().Folded; !slices.Equal(folded, []string{foldAPI}) {
 		t.Fatalf("saved folds = %v", folded)
 	}
 	if model.rowActions() != actionsProject {
@@ -117,7 +124,7 @@ func TestTreeGroupsRowsByProjectAndFolds(t *testing.T) {
 	idle := treeModel()
 	idle.allAgents, idle.agents = nil, nil
 	attachAgentsToWorktrees(idle.worktrees, nil)
-	idle.treeClosed = map[string]bool{"group:api": true}
+	idle.treeClosed = map[string]bool{foldAPI: true}
 	updated, _ = idle.Update(keyPress("enter"))
 	if got := updated.(dashboardModel); got.action != actionNone || rowTargets(got.rows()) != "/src/api /src/api__worktrees/fix" || got.selectedTarget() != "/src/api" {
 		t.Fatalf("Enter on a project without agents: rows %q, action %d, cursor %q", rowTargets(got.rows()), got.action, got.selectedTarget())
@@ -151,7 +158,7 @@ func TestTreeLensFilterAndBoard(t *testing.T) {
 		t.Fatal("the filter was not saved")
 	}
 	// A folded project still shows a waiting agent under the filter.
-	model.treeClosed = map[string]bool{"group:api": true}
+	model.treeClosed = map[string]bool{foldAPI: true}
 	if got := rowTargets(model.rows()); got != "%1" {
 		t.Fatalf("filter hid a waiting agent of a folded project: %q", got)
 	}
@@ -225,27 +232,35 @@ func TestTreeRowActionSets(t *testing.T) {
 	if direct, menu := entriesAt(2); direct != "enter n i y x d c a v :" || menu != "h" {
 		t.Fatalf("agent row keys = %q / %q", direct, menu)
 	}
-	model.treeClosed = map[string]bool{"group:api": true}
+	model.treeClosed = map[string]bool{foldAPI: true}
 	if direct, menu := entriesAt(0); model.rowActions() != actionsProject || direct != "enter n c a v :" || menu != "" {
 		t.Fatalf("project row keys = %q / %q", direct, menu)
 	}
 
-	// A new worktree or agent from a row of another project targets it.
-	other := filepath.Join(t.TempDir(), "other")
-	if err := os.Mkdir(other, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// A new worktree or agent from a row of another repository targets it.
+	other := newAgentTestRepo(t)
+	scratch := t.TempDir()
 	model = treeModel()
-	model.allAgents = append(model.allAgents, item{kind: "session", target: "%9", pane: "%9", cwd: other, status: "working"})
+	model.allAgents = append(model.allAgents,
+		item{kind: "session", target: "%9", pane: "%9", cwd: other, status: "working"},
+		item{kind: "session", target: "%8", pane: "%8", cwd: scratch, status: "working"})
 	model.agents = model.allAgents
-	model.index = slices.IndexFunc(model.rows(), func(row item) bool { return row.target == "%9" })
-	if got := model.actionRepo(); got != other {
-		t.Fatalf("other project repo = %q, want %q", got, other)
+	pick := func(target string) {
+		model.index = slices.IndexFunc(model.rows(), func(row item) bool { return row.target == target })
 	}
-	// A row whose directory is gone falls back to the launch directory.
-	model.index = slices.IndexFunc(model.rows(), func(row item) bool { return row.target == "%2" })
-	if got := model.actionRepo(); got != model.cwd {
-		t.Fatalf("missing directory repo = %q", got)
+	pick("%9")
+	if got, err := model.actionRepo(); got != other || err != nil {
+		t.Fatalf("other project repo = %q, %v; want %q", got, err, other)
+	}
+	// A folder outside Git has no repository; the launch one serves.
+	pick("%8")
+	if got, err := model.actionRepo(); got != model.cwd || err != nil {
+		t.Fatalf("folder outside Git repo = %q, %v", got, err)
+	}
+	// A gone folder is an error, never a quiet switch to the launch repository.
+	pick("%2")
+	if got, err := model.actionRepo(); err == nil || got != "" {
+		t.Fatalf("missing folder repo = %q, %v; want an error", got, err)
 	}
 }
 
@@ -396,7 +411,7 @@ func TestTreeRendersEveryModeAtEveryWidth(t *testing.T) {
 				model := treeModel()
 				model.width, model.treeComfy, model.treeBoard = width, mode == 1, mode == 2
 				if mode == 3 {
-					model.treeClosed = map[string]bool{"group:api": true}
+					model.treeClosed = map[string]bool{foldAPI: true}
 				}
 				for index := range model.rows() {
 					model.index = index
@@ -419,7 +434,7 @@ func TestTreeRendersEveryModeAtEveryWidth(t *testing.T) {
 			t.Fatalf("plain tree lacks %q:\n%s", want, view)
 		}
 	}
-	model.treeClosed = map[string]bool{"group:api": true}
+	model.treeClosed = map[string]bool{foldAPI: true}
 	if view := ansi.Strip(model.View()); !strings.Contains(view, "+ 2 items") {
 		t.Fatalf("plain folded project:\n%s", view)
 	}
@@ -469,11 +484,11 @@ index 2cfdfdc..3278308 100644
 --- a/cli.go
 +++ b/cli.go
 @@ -42,4 +42,5 @@ func contextCommand
- 	case "session":
+`+" \tcase \"session\":"+`
 -	old()
 +	new()
 +	more()
- 	case "history":
+`+" \tcase \"history\":"+`
 \ No newline at end of file
 diff --git a/gone.go b/gone.go
 --- a/gone.go
@@ -712,7 +727,7 @@ func TestTreeFilterCycleFoldAllAndBoardKeys(t *testing.T) {
 	// was on; z again opens them all.
 	model.index = 3 // %2, under web
 	press("z")
-	if got := rowTargets(model.rows()); got != "group:api group:me group:web" || model.selectedTarget() != "group:web" {
+	if got := rowTargets(model.rows()); got != foldAPI+" "+foldMe+" "+foldWeb || model.selectedTarget() != foldWeb {
 		t.Fatalf("z rows = %q, selected %q", got, model.selectedTarget())
 	}
 	press("z")
@@ -720,12 +735,12 @@ func TestTreeFilterCycleFoldAllAndBoardKeys(t *testing.T) {
 		t.Fatalf("second z rows = %q", got)
 	}
 	// With one project already closed, z closes the rest.
-	model.treeClosed = map[string]bool{"group:me": true}
+	model.treeClosed = map[string]bool{foldMe: true}
 	press("z")
-	if got := rowTargets(model.rows()); got != "group:api group:me group:web" {
+	if got := rowTargets(model.rows()); got != foldAPI+" "+foldMe+" "+foldWeb {
 		t.Fatalf("z with one closed project = %q", got)
 	}
-	if folded := loadSettings().Folded; !slices.Equal(folded, []string{"group:api", "group:me", "group:web"}) {
+	if folded := loadSettings().Folded; !slices.Equal(folded, []string{foldAPI, foldWeb, foldMe}) {
 		t.Fatalf("saved folds = %v", folded)
 	}
 

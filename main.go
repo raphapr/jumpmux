@@ -93,8 +93,9 @@ type item struct {
 	repo string
 	// thread holds what the Threads tab shows of a Pi session file; target is the file.
 	thread threadRecord
-	// group is the project a Tree row belongs to.
-	group string
+	// group is the name of the project a Tree row belongs to; groupKey is the
+	// project's root folder, which identifies it in folds and comparisons.
+	group, groupKey string
 }
 
 type worktree struct {

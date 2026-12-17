@@ -210,6 +210,7 @@ type dashboardModel struct {
 	// is true while a diff line is being chosen for a new one.
 	reviewComments []reviewComment
 	reviewTarget   string // row the comments belong to
+	reviewSession  string // Pi session of that row's agent; a pane can switch sessions
 	reviewPick     bool
 	reviewCursor   int
 	// frameRows holds rows() for the length of one View call only. View has a
@@ -587,18 +588,24 @@ func (m dashboardModel) mergedWorktrees() []item {
 // actionRepo is the repository a new worktree or agent is created in: the
 // selected worktree's on the Worktrees tab, which may show other repositories,
 // else the one the dashboard runs in.
-func (m dashboardModel) actionRepo() string {
+func (m dashboardModel) actionRepo() (string, error) {
 	selected, ok := m.selected()
 	if ok && selected.kind == "worktree" && selected.repo != "" {
-		return selected.repo
+		return selected.repo, nil
 	}
-	// A Tree row of another project targets that project, not the launch directory.
+	// A Tree row of another project targets that project, not the launch
+	// directory. A gone folder is an error, never a quiet switch to another
+	// repository; a folder outside Git, such as a scratch agent's, has no
+	// repository of its own, so the launch one serves.
 	if ok && m.tab == tabTree && selected.cwd != "" {
-		if _, err := os.Stat(selected.cwd); err == nil {
-			return selected.cwd
+		if _, err := os.Stat(selected.cwd); err != nil {
+			return "", fmt.Errorf("the project folder %s is unavailable: %w", compactHome(selected.cwd), err)
+		}
+		if _, err := gitOutput(selected.cwd, "rev-parse", "--show-toplevel"); err == nil {
+			return selected.cwd, nil
 		}
 	}
-	return m.cwd
+	return m.cwd, nil
 }
 
 // worktreeRoots lists the directories whose repositories join the Worktrees
@@ -662,10 +669,10 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 	case menuOpen, menuForkThread:
 		// A folded project jumps to its most urgent agent; without one it opens.
 		if ok && selected.kind == treeGroupKind {
-			if len(selected.agents) == 0 || selected.agents[0].kind != "session" {
+			if !foldHasAgent(selected) {
 				delete(m.treeClosed, selected.target)
 				m.persistView()
-				m.restoreSelection(m.firstInGroup(selected.title))
+				m.restoreSelection(m.firstInGroup(selected.groupKey))
 				if row, ok := m.selected(); ok {
 					return m, m.requestPreview(row)
 				}
@@ -696,8 +703,9 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 	case menuDiff:
 		if ok && selected.kind != treeGroupKind {
 			// Comments on another row's diff do not belong to this one.
-			if selected.target != m.reviewTarget {
-				m.reviewComments, m.reviewTarget = nil, selected.target
+			agent, _ := reviewAgent(selected)
+			if selected.target != m.reviewTarget || agent.agentSessionID != m.reviewSession {
+				m.reviewComments, m.reviewTarget, m.reviewSession = nil, selected.target, agent.agentSessionID
 			}
 			m.reviewPick = false
 			m.diff, m.diffBase, m.loading, m.panelFocus = true, false, true, panelLeft
@@ -775,12 +783,17 @@ func (m *dashboardModel) beginAddWorktree() tea.Cmd {
 		m.err = err
 		return nil
 	}
+	repo, err := m.actionRepo()
+	if err != nil {
+		m.err = err
+		return nil
+	}
+	m.actionDir = repo
 	m.action, m.err = actionAddWorktree, nil
 	m.actionTextInput.SetValue("")
 	m.lastClickTarget, m.lastClickAt = "", time.Time{}
 	m.branchRefs, m.branchRefsErr = nil, nil
 	m.branchRefsRequest++
-	m.actionDir = m.actionRepo()
 	request, cwd := m.branchRefsRequest, m.actionDir
 	// Load refs once per prompt so the panel matches keystrokes in memory. A
 	// failed load is shown; Enter still resolves the branch again.
@@ -797,7 +810,11 @@ func (m *dashboardModel) beginNewAgent() tea.Cmd {
 		return nil
 	}
 	// Fail before the prompt is typed, not after naming runs.
-	repo := m.actionRepo()
+	repo, err := m.actionRepo()
+	if err != nil {
+		m.err = err
+		return nil
+	}
 	if _, err := primaryWorktree(repo); err != nil {
 		m.err = err
 		return nil
@@ -1800,10 +1817,10 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(commands...)
 	case agentGitMsg:
 		m.agentGitInFlight = false
-		return m.applyAgentGit(msg)
+		return m.applyAgentGit(msg, false)
 	case agentPRMsg:
 		m.agentPRInFlight = false
-		return m.applyAgentGit(agentGitMsg(msg))
+		return m.applyAgentGit(agentGitMsg(msg), true)
 	case worktreeDataMsg:
 		if msg.generation != m.worktreeGeneration {
 			return m, nil
@@ -2309,7 +2326,8 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.help, m.helpOffset = true, 0
 		return m, nil
 	}
-	if key == " " && !m.filter {
+	// The diff view draws over the menu and its prompts, so Space waits for the list.
+	if key == " " && !m.filter && !m.diff {
 		cmd := m.openActionMenu()
 		return m, cmd
 	}
@@ -3453,7 +3471,10 @@ func mergeWorktreeData(current, incoming []item, stage worktreeStage) []item {
 // applyAgentGit stores agent Git details. Details without pull requests keep
 // the PR already known for the same branch, so the Git-only and the PR lookups
 // can land in either order.
-func (m dashboardModel) applyAgentGit(msg agentGitMsg) (tea.Model, tea.Cmd) {
+// applyAgentGit stores Git details. A PR result (prOnly) carries a Git
+// snapshot taken before a slow gh call, so it adds only its PR fields to
+// newer Git details, and is dropped when the branch has changed since.
+func (m dashboardModel) applyAgentGit(msg agentGitMsg, prOnly bool) (tea.Model, tea.Cmd) {
 	if m.refreshPaused() {
 		return m, nil
 	}
@@ -3479,11 +3500,15 @@ func (m dashboardModel) applyAgentGit(msg agentGitMsg) (tea.Model, tea.Cmd) {
 		if !activePaths[detail.cwd] {
 			continue
 		}
-		if !detail.prLoaded {
-			cached := m.agentGit[detail.cwd]
-			if cached.branch == detail.branch {
-				copyPRStatus(&detail, cached)
-			}
+		cached, known := m.agentGit[detail.cwd]
+		switch {
+		case prOnly && known && cached.branch != detail.branch:
+			continue
+		case prOnly && known:
+			copyPRStatus(&cached, detail)
+			detail = cached
+		case !detail.prLoaded && cached.branch == detail.branch:
+			copyPRStatus(&detail, cached)
 		}
 		m.agentGit[detail.cwd] = detail
 		m.gitCache[detail.cwd] = detail

@@ -669,7 +669,7 @@ func TestWorktreeScopeToggle(t *testing.T) {
 		t.Fatalf("header = %q", header)
 	}
 	// New worktrees and agents go to the selected row's repository.
-	if repo := model.actionRepo(); repo != "/other" {
+	if repo, _ := model.actionRepo(); repo != "/other" {
 		t.Fatalf("action repository = %q", repo)
 	}
 

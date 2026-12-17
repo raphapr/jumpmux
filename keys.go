@@ -41,6 +41,12 @@ func (m dashboardModel) rowActions() rowActions {
 	return actionsNone
 }
 
+// foldHasAgent reports whether a folded project holds an agent. Its rows are
+// sorted most urgent first, and worktrees rank last.
+func foldHasAgent(fold item) bool {
+	return len(fold.agents) > 0 && fold.agents[0].kind == "session"
+}
+
 func entry(action menuAction, key, label, group string) actionMenuEntry {
 	return actionMenuEntry{action: action, key: key, label: label, group: group}
 }
@@ -86,7 +92,7 @@ func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
 		}
 		return append(entries, newEntries...)
 	case actionsProject:
-		entries = append(entries, entry(menuOpen, "enter", map[bool]string{true: "jump to most urgent", false: "open project"}[len(selected.agents) > 0], "go"))
+		entries = append(entries, entry(menuOpen, "enter", map[bool]string{true: "jump to most urgent", false: "open project"}[foldHasAgent(selected)], "go"))
 		if waiting {
 			entries = append(entries, entry(menuNextAttention, "n", "next waiting", "go"))
 		}
@@ -400,14 +406,14 @@ func (m dashboardModel) handleTreeKey(key string) (tea.Model, tea.Cmd, bool) {
 		case forward && selected.kind == treeGroupKind:
 			delete(m.treeClosed, selected.target)
 			m.persistView()
-			target = m.firstInGroup(selected.title)
-		case !forward && selected.kind != treeGroupKind && selected.group != "" && m.treeLens == lensAll && m.query == "":
+			target = m.firstInGroup(selected.groupKey)
+		case !forward && selected.kind != treeGroupKind && selected.groupKey != "" && m.treeLens == lensAll && m.query == "":
 			if m.treeClosed == nil {
 				m.treeClosed = map[string]bool{}
 			}
-			m.treeClosed[treeGroupKind+":"+selected.group] = true
+			m.treeClosed[foldTarget(selected.groupKey)] = true
 			m.persistView()
-			target = treeGroupKind + ":" + selected.group
+			target = foldTarget(selected.groupKey)
 		default:
 			return m, nil, true
 		}
@@ -429,6 +435,14 @@ func (m dashboardModel) handleTreeKey(key string) (tea.Model, tea.Cmd, bool) {
 
 // foldAll closes every project, or opens all when none is open, keeping the cursor's project.
 func (m *dashboardModel) foldAll(notice bool) {
+	// The board and a filtered list show no folds, so z there would rebuild
+	// the saved folds from a partial list.
+	if m.treeBoard || m.treeLens != lensAll || m.query != "" {
+		if notice {
+			m.setNotice("Folds: clear the filter and use the list first")
+		}
+		return
+	}
 	rows := m.rows()
 	closing := false
 	for _, row := range rows {
@@ -438,15 +452,15 @@ func (m *dashboardModel) foldAll(notice bool) {
 	m.treeClosed = map[string]bool{}
 	if closing {
 		for _, row := range rows {
-			if row.group != "" {
-				m.treeClosed[treeGroupKind+":"+row.group] = true
+			if row.groupKey != "" {
+				m.treeClosed[foldTarget(row.groupKey)] = true
 			}
 		}
 	}
-	if ok && closing && selected.group != "" {
-		m.restoreSelection(treeGroupKind + ":" + selected.group)
+	if ok && closing && selected.groupKey != "" {
+		m.restoreSelection(foldTarget(selected.groupKey))
 	} else if ok && selected.kind == treeGroupKind {
-		m.restoreSelection(m.firstInGroup(selected.title))
+		m.restoreSelection(m.firstInGroup(selected.groupKey))
 	} else if ok {
 		m.restoreSelection(selected.target)
 	}

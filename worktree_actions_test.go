@@ -473,7 +473,8 @@ func TestDashboardWorktreeActionModes(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/test,1,0")
 	model := newDashboard("/repo")
 	model.width, model.height, model.tab = 120, 30, tabTree
-	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
+	// Listed worktrees always carry their repository, which add and new agent use.
+	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", repo: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/feature", cwd: "/feature", repo: "/repo", branch: "feature"}}
 	model.index = 1
 	if selected, _ := model.selected(); selected.target != "/feature" {
 		t.Fatalf("row 1 = %q, want the launch project's row first", selected.target)

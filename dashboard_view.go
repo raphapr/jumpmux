@@ -1365,7 +1365,7 @@ func (m dashboardModel) rowHints() []string {
 	case !ok:
 		return []string{keyHint("c", "new agent"), keyHint("a", "add worktree"), keyHint("/", "search")}
 	case selected.kind == treeGroupKind:
-		return []string{keyHint("enter", map[bool]string{true: "jump", false: "open"}[len(selected.agents) > 0]), keyHint("l", "open"), keyHint("z", "open all")}
+		return []string{keyHint("enter", map[bool]string{true: "jump", false: "open"}[foldHasAgent(selected)]), keyHint("l", "open"), keyHint("z", "open all")}
 	case selected.kind == "worktree":
 		return append([]string{keyHint("enter", "open shell"), keyHint("c", "new agent"), keyHint("d", "diff"), peek}, m.foldHint(selected)...)
 	}
@@ -1381,12 +1381,12 @@ func (m dashboardModel) rowHints() []string {
 // foldHint offers h on a row of a project with more than one row, where the
 // guides show a group that folds. It is last, so a narrow bar drops it first.
 func (m dashboardModel) foldHint(selected item) []string {
-	if m.tab != tabTree || m.treeBoard || m.treeLens != lensAll || m.query != "" || selected.group == "" {
+	if m.tab != tabTree || m.treeBoard || m.treeLens != lensAll || m.query != "" || selected.groupKey == "" {
 		return nil
 	}
 	count := 0
 	for _, row := range m.rows() {
-		if row.group == selected.group {
+		if row.groupKey == selected.groupKey {
 			count++
 		}
 	}

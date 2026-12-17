@@ -59,12 +59,27 @@ func sendAgentPrompt(agent item, text string) error {
 		if state.Status == "question" {
 			return errAgentAsking
 		}
-		if _, err := tmuxOutput("send-keys", "-t", agent.pane, "-l", "--", text); err != nil {
+		if err := typeIntoPane(agent.pane, text); err != nil {
 			return err
 		}
 		_, err = tmuxOutput("send-keys", "-t", agent.pane, "Enter")
 		return err
 	})
+}
+
+// typeIntoPane types one line into a pane through a tmux buffer fed on stdin,
+// so the text never shows in the process list or meets the argument size
+// limit. The buffer is named for this process and pane, and deleted after.
+func typeIntoPane(pane, text string) error {
+	buffer := fmt.Sprintf("jumpmux-%d-%s", os.Getpid(), strings.TrimPrefix(pane, "%"))
+	if err := tmuxLoadBuffer(text, "-b", buffer); err != nil {
+		return err
+	}
+	if _, err := tmuxOutput("paste-buffer", "-d", "-b", buffer, "-t", pane); err != nil {
+		_, _ = tmuxOutput("delete-buffer", "-b", buffer)
+		return err
+	}
+	return nil
 }
 
 // copyToTmux puts text in a tmux buffer and, where tmux can reach it, the system clipboard.
@@ -200,6 +215,18 @@ func (m dashboardModel) handleAgentActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd
 	return m, nil
 }
 
+// diffPath reads the path of a ---/+++ header. Git C-quotes unusual names,
+// as in "b/caf\303\251.go", and ends a name that holds a space with a tab.
+func diffPath(header, prefix string) string {
+	name := strings.TrimSuffix(header, "\t")
+	if strings.HasPrefix(name, `"`) {
+		if unquoted, err := strconv.Unquote(name); err == nil {
+			name = unquoted
+		}
+	}
+	return strings.TrimPrefix(name, prefix)
+}
+
 // diffLineRef names the file and line of a diff line: the new file's line for
 // an added or unchanged line, the old file's for a removed one. Headers and
 // lines outside a hunk have none.
@@ -214,9 +241,9 @@ func diffLineRef(lines []string, index int) (file string, line int, removed, ok 
 		case strings.HasPrefix(text, "diff --git "):
 			file, oldFile, inHunk = "", "", false
 		case !inHunk && strings.HasPrefix(text, "--- "):
-			oldFile = strings.TrimPrefix(strings.TrimPrefix(text, "--- "), "a/")
+			oldFile = diffPath(strings.TrimPrefix(text, "--- "), "a/")
 		case !inHunk && strings.HasPrefix(text, "+++ "):
-			if file = strings.TrimPrefix(strings.TrimPrefix(text, "+++ "), "b/"); file == "/dev/null" {
+			if file = diffPath(strings.TrimPrefix(text, "+++ "), "b/"); file == "/dev/null" {
 				file = oldFile
 			}
 		case strings.HasPrefix(text, "@@ "):
@@ -232,6 +259,10 @@ func diffLineRef(lines []string, index int) (file string, line int, removed, ok 
 		case inHunk && position == index:
 			switch {
 			case strings.HasPrefix(text, "-"):
+				// A removed line's number counts in the old file, which a rename names apart.
+				if oldFile != "" && oldFile != "/dev/null" {
+					file = oldFile
+				}
 				return file, oldLine, true, file != ""
 			case strings.HasPrefix(text, "+"), strings.HasPrefix(text, " "):
 				return file, newLine, false, file != ""
@@ -339,6 +370,10 @@ func (m dashboardModel) sendReview() (tea.Model, tea.Cmd) {
 		return m, nil
 	case !ok:
 		m.err = errors.New("no agent runs in this worktree; the comments stay")
+		return m, nil
+	case agent.agentSessionID != m.reviewSession:
+		// The pane now runs another Pi session, which never saw this diff.
+		m.err = errors.New("the agent switched to another Pi session; the comments stay")
 		return m, nil
 	}
 	prompt, count := reviewPrompt(m.reviewComments), len(m.reviewComments)

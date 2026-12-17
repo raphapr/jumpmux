@@ -21,6 +21,9 @@ import (
 const (
 	threadReplyLimit = 600
 	threadLineLimit  = 4 << 20
+	// threadSchema goes up when a record gains a field that needs a full read;
+	// 1 added Tokens and Provider.
+	threadSchema = 1
 )
 
 // threadRecord is what jumpmux keeps of one Pi session file. Size and Modified
@@ -44,6 +47,9 @@ type threadRecord struct {
 	Full   bool `json:"full,omitempty"`
 	// Offset is how far the full read got, so a file that grew is read from there.
 	Offset int64 `json:"offset,omitempty"`
+	// Schema is the threadSchema the record was read with; an older record
+	// lacks fields added since, so it is read again from the start.
+	Schema int `json:"schema,omitempty"`
 	// search is the lowercase text a query is matched against, and searchTitle
 	// the lowercase title, which ranks a session first when it holds every word.
 	// project is the folder's project name, worked out once for every frame.
@@ -133,12 +139,13 @@ func listThreads() (threads []item, indexing bool, err error) {
 		}
 		seen[path] = true
 		record, ok := threadIndex.records[path]
-		if !ok || record.Size != info.Size() || !record.Modified.Equal(info.ModTime()) {
+		outdated := ok && record.Schema != threadSchema
+		if !ok || outdated || record.Size != info.Size() || !record.Modified.Equal(info.ModTime()) {
 			// A session file only grows, so a longer one continues from Offset.
-			if !ok || record.Offset == 0 || info.Size() < record.Size {
+			if !ok || outdated || record.Offset == 0 || info.Size() < record.Size {
 				record = readThreadStart(path)
 			}
-			record.Size, record.Modified, record.Full = info.Size(), info.ModTime(), false
+			record.Size, record.Modified, record.Full, record.Schema = info.Size(), info.ModTime(), false, threadSchema
 			threadIndex.records[path], threadIndex.dirty = record, true
 		}
 		if !record.Full {
@@ -210,7 +217,7 @@ func indexThreads(paths []string) {
 		base := threadIndex.records[path]
 		threadIndex.Unlock()
 		full := readThreadFull(path, base)
-		full.Size, full.Modified, full.Full = info.Size(), info.ModTime(), true
+		full.Size, full.Modified, full.Full, full.Schema = info.Size(), info.ModTime(), true, threadSchema
 		threadIndex.Lock()
 		threadIndex.records[path], threadIndex.dirty = full, true
 		if index%50 == 49 {
@@ -490,7 +497,8 @@ func openThread(thread item, fork bool) error {
 // threadShortID is the start of the session ID, enough for jumpmux history
 // open and pi --session in most cases.
 func threadShortID(thread item) string {
-	return thread.agentSessionID[:min(len(thread.agentSessionID), 8)]
+	// The ID comes from a session file, so it may hold control characters.
+	return ansi.Truncate(safeText(thread.agentSessionID), 8, "")
 }
 
 // findThread picks the thread whose session ID starts with id.
