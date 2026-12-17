@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,7 +92,9 @@ func TestCommandDispatchRejectsUnknownAndMalformedOperations(t *testing.T) {
 		{"agent", runAgentCommand([]string{"other"})},
 		{"worktree", runWorktreeCommand("", []string{"other"})},
 		{"session", runSessionCommand([]string{"other"})},
-		{"removed next", runAgentCommand([]string{"next"})},
+		{"next with an argument", runAgentCommand([]string{"next", "%1"})},
+		{"prev with an argument", runAgentCommand([]string{"prev", "%1"})},
+		{"status with an argument", runStatusCommand([]string{"--json"}, io.Discard)},
 		{"removed seen", runAgentCommand([]string{"seen"})},
 		{"removed read", runAgentCommand([]string{"read", "%1"})},
 		{"removed wait", runAgentCommand([]string{"wait", "%1"})},

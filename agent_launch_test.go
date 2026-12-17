@@ -280,36 +280,36 @@ func TestConsumeAgentLaunchRejectsExpiredAndInvalidIDs(t *testing.T) {
 func TestDashboardNewAgentOutsideRepositoryFailsBeforePrompt(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/tmux-test,1,0")
 	model := newDashboard(t.TempDir())
-	model.width, model.height, model.tab = 100, 20, tabAgents
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	model.width, model.height, model.tab = 100, 20, tabTree
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	if model = updated.(dashboardModel); model.action != actionNone || model.err == nil {
-		t.Fatalf("A outside a repository = %v, %v", model.action, model.err)
+		t.Fatalf("c outside a repository = %v, %v", model.action, model.err)
 	}
 }
 
 func TestDashboardNewAgentFlowRejectsStaleNames(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/tmux-test,1,0")
 	model := newDashboard(newAgentTestRepo(t))
-	model.width, model.height, model.tab = 100, 20, tabAgents
+	model.width, model.height, model.tab = 100, 20, tabTree
 	press := func(msg tea.KeyMsg) tea.Cmd {
 		updated, command := model.Update(msg)
 		model = updated.(dashboardModel)
 		return command
 	}
 
-	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	if model.action != actionAgentPrompt {
-		t.Fatalf("A on empty Agents tab = %v", model.action)
+		t.Fatalf("c on empty Tree tab = %v", model.action)
 	}
 	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("fix cache")})
-	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "prompt: ") || !strings.Contains(footer, "Enter Name") {
+	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "prompt: ") || !strings.Contains(footer, "↵ name") {
 		t.Fatalf("prompt footer = %q", footer)
 	}
 	if command := press(tea.KeyMsg{Type: tea.KeyEnter}); command == nil || model.action != actionAgentNaming || model.agentPrompt != "fix cache" {
 		t.Fatalf("Enter did not start naming: %v %q", model.action, model.agentPrompt)
 	}
-	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "Naming branch") || model.modeLabel() != "WORKING" {
-		t.Fatalf("naming footer = %q, mode %q", footer, model.modeLabel())
+	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "Naming branch") || !strings.Contains(footer, "new agent") {
+		t.Fatalf("naming footer = %q", footer)
 	}
 
 	updated, _ := model.Update(agentNameMsg{request: model.agentNameRequest - 1, branch: "fix/stale"})
@@ -321,12 +321,12 @@ func TestDashboardNewAgentFlowRejectsStaleNames(t *testing.T) {
 	if model.action != actionAgentBranch || model.actionTextInput.Value() != "agent/fix-cache" {
 		t.Fatalf("name result = %v %q", model.action, model.actionTextInput.Value())
 	}
-	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "naming failed, branch: ") || !strings.Contains(footer, "Enter Create") {
+	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "naming failed, branch: ") || !strings.Contains(footer, "↵ create") {
 		t.Fatalf("fallback footer = %q", footer)
 	}
 
 	press(tea.KeyMsg{Type: tea.KeyEsc})
-	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("other")})
 	press(tea.KeyMsg{Type: tea.KeyEnter})
 	request := model.agentNameRequest

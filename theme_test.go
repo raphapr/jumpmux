@@ -14,6 +14,7 @@ import (
 
 func TestColorSchemes(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	defer applyColorScheme(schemeDefault)
 
 	if len(colorSchemes) != 16 {
@@ -62,9 +63,11 @@ func TestColorSchemes(t *testing.T) {
 		t.Fatalf("loaded scheme = %s", model.scheme.slug())
 	}
 
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	// The theme picker is t in the view card.
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	updated, _ = updated.(dashboardModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
 	got := updated.(dashboardModel)
-	if !got.themePicker || got.scheme != schemeEmberforge {
+	if !got.themePicker || got.actionMenu || got.scheme != schemeEmberforge {
 		t.Fatalf("theme picker = %#v", got)
 	}
 	updated, _ = got.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -141,7 +144,12 @@ func TestThemePickerFiltersAndCancels(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 40, 10
 
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	// t alone no longer opens the picker.
+	if updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}}); updated.(dashboardModel).themePicker {
+		t.Fatal("t opened the theme picker directly")
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	updated, _ = updated.(dashboardModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
 	model = updated.(dashboardModel)
 	for _, key := range "cat" {
 		updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
@@ -151,7 +159,7 @@ func TestThemePickerFiltersAndCancels(t *testing.T) {
 		t.Fatalf("filtered picker = %#v", model)
 	}
 	picker := ansi.Strip(model.View())
-	if !strings.Contains(picker, "[Agents") || !strings.Contains(picker, "> catppuccin-latte") || strings.Contains(picker, "Built-in") || strings.Contains(picker, "Catppuccin\n") || !strings.Contains(picker, "Apply") || !strings.Contains(picker, "Cancel") || len(strings.Split(picker, "\n")) != model.height {
+	if !strings.Contains(picker, "Tree") || !strings.Contains(picker, "> catppuccin-latte") || strings.Contains(picker, "Built-in") || strings.Contains(picker, "Catppuccin\n") || !strings.Contains(picker, "apply") || !strings.Contains(picker, "cancel") || len(strings.Split(picker, "\n")) != model.height {
 		t.Fatalf("picker view = %q", picker)
 	}
 

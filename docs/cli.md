@@ -2,11 +2,12 @@
 
 ## Usage
 
-CLI resource commands use singular nouns. `--tab` values use plural tab names.
+CLI resource commands use singular nouns. `--tab` takes `tree`, `sessions`, or `history`; `agents` and `worktrees` still open the Tree tab, which replaced those tabs.
 
 ```console
-jumpmux                    # open the dashboard with the saved scope
+jumpmux                    # open the dashboard on the Tree tab, with the saved scope
 jumpmux -t sessions        # open the Sessions tab (`--tab` also works)
+jumpmux -t history         # open the History tab
 jumpmux session list       # print sessions (`--json` for scripts)
 jumpmux session open dev
 jumpmux session last       # switch to the previous tmux session
@@ -17,6 +18,9 @@ jumpmux history fork 01a2569a         # continue in a new session
 jumpmux agent list
 jumpmux agent open <session-id|pane-id>
 jumpmux agent new "fix the flaky cache test"
+jumpmux agent next         # switch to the next agent that waits for you
+jumpmux agent prev         # the same, backward
+jumpmux status             # agent counts for the tmux status line
 jumpmux worktree add feature/example --detach --json
 jumpmux worktree list
 jumpmux --list             # print available contexts
@@ -32,6 +36,26 @@ Worktree `remove`, `cleanup`, `rebase`, and `merge`, plus Session `remove`, ask 
 `jumpmux history open <id>` and `history fork <id>` take a Pi session ID or the start of one, as `history list` prints it. See [History](dashboard.md#history) for what resume and fork do.
 
 `jumpmux worktree remove <id>` refuses a worktree with changed or untracked files. Add `--stash` to save them in the Git stash first, or `--force` to discard them, as in `jumpmux worktree remove <id> --stash --yes`. Ignored files, such as `.env` or `node_modules/`, are deleted in every mode and never stashed; the confirmation names them first, and with `--yes` jumpmux prints them after removal.
+
+## Reach waiting agents from tmux
+
+`jumpmux agent next` switches to the next agent that asked a question or finished unseen, in any tmux session. It visits questions first, skips the pane you are in, and continues after it, so repeated presses visit every waiting agent; `agent prev` walks the other way. It is the dashboard's `n` key as a command, for a tmux key binding:
+
+```tmux
+bind n run-shell "jumpmux agent next"
+bind N run-shell "jumpmux agent prev"
+```
+
+When no agent waits, it shows `No agent waits for you` in the tmux status line, or prints it outside tmux.
+
+`jumpmux status` prints how many agents ask a question, finished unseen, and work, across all tmux sessions, as `◆1 ●1 ◐2`, with Nerd icons when `glyphs = "nerd"`, or as `?1 *1 W2` with `glyphs = "ascii"` or `JUMPMUX_PLAIN=1`. A zero count is left out, and the line is empty when there is nothing to report. Add it to the status line:
+
+```tmux
+set -g status-right "#(jumpmux status) %H:%M"
+set -g status-interval 5
+```
+
+tmux runs the command every `status-interval` seconds, so the counts can be that old.
 
 ## Start an agent from a prompt
 

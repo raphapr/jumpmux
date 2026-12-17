@@ -9,10 +9,11 @@ import (
 
 func TestDashboardConfig(t *testing.T) {
 	defer func() {
-		nerdFontEnabled = true
+		glyphMode = glyphsUnicode
 		applyColorScheme(schemeDefault)
 	}()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	path, err := configPath()
 	if err != nil {
 		t.Fatal(err)
@@ -25,12 +26,13 @@ func TestDashboardConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.theme != schemeTealDrift || config.defaultScope != scopeSession || !config.hasNerdFont || config.nerdFont || config.preview != [tabCount]bool{true, false, false, true} {
+	// The removed tabs' preview keys still load and change nothing.
+	if config.theme != schemeTealDrift || config.defaultScope != scopeSession || config.glyphs != glyphsASCII || config.preview != [tabCount]bool{true, false, true} {
 		t.Fatalf("config = %#v", config)
 	}
 	model := newDashboardForLaunch("/repo", "")
-	if model.scheme != schemeTealDrift || model.scope != scopeSession || nerdFontEnabled || dashboardIcon(gitDiffIcon, "*") != "*" || model.previewEnabled != [tabCount]bool{true, false, false, true} {
-		t.Fatalf("dashboard preferences = theme %q, scope %q, nerd font %t", model.scheme.slug(), model.scope.label(), nerdFontEnabled)
+	if model.scheme != schemeTealDrift || model.scope != scopeSession || glyphMode != glyphsASCII || dashboardIcon(gitDiffIcon, "*") != "*" || model.previewEnabled != [tabCount]bool{true, false, true} {
+		t.Fatalf("dashboard preferences = theme %q, scope %q, glyphs %q", model.scheme.slug(), model.scope.label(), glyphMode.label())
 	}
 
 	if err := saveColorScheme(schemeEmberforge); err != nil {
@@ -155,7 +157,8 @@ func TestConfigDecodeErrorsNameTheFailingLine(t *testing.T) {
 	}
 }
 
-func TestColumnsConfig(t *testing.T) {
+// An older config with [columns] still loads; the Tree tab has fixed columns.
+func TestLegacyColumnsConfigIsAcceptedAndIgnored(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	path, err := configPath()
 	if err != nil {
@@ -168,26 +171,13 @@ func TestColumnsConfig(t *testing.T) {
 		}
 	}
 
-	write("[columns]\nagents = [\"status\", \"title\", \"where\", \"title\"]\nworktrees = []\n")
-	config, err := loadConfig()
-	if err != nil {
-		t.Fatal(err)
+	write("[columns]\nagents = [\"status\", \"time\", \"title\"]\nworktrees = []\n")
+	if _, err := loadConfig(); err != nil {
+		t.Fatalf("legacy columns rejected: %v", err)
 	}
-	if got := strings.Join(config.columns[tabAgents], ","); got != "status,title,where" {
-		t.Fatalf("agent columns = %q", got)
-	}
-	if got := strings.Join(config.columns[tabWorktrees], ","); got != strings.Join(defaultColumns[tabWorktrees], ",") {
-		t.Fatalf("empty worktree columns = %q, want defaults", got)
-	}
-	if model := newDashboardForLaunch("/repo", ""); strings.Join(model.columnOrder[tabAgents], ",") != "status,title,where" {
-		t.Fatalf("dashboard columns = %q", model.columnOrder[tabAgents])
-	}
-
 	for data, want := range map[string]string{
-		"[columns]\nagents = [\"mux\"]\n":      `columns.agents: unknown column "mux"; use number, project, branch`,
-		"[columns]\nworktrees = [\"where\"]\n": `columns.worktrees: unknown column "where"; use number, project, worktree`,
-		"[columns]\nsessions = [\"name\"]\n":   `columns uses unsupported "sessions"`,
-		"[columns]\nagents = \"title\"\n":      "columns",
+		"[columns]\nsessions = [\"name\"]\n": `columns uses unsupported "sessions"`,
+		"[columns]\nagents = \"title\"\n":    "columns",
 	} {
 		write(data)
 		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), want) {
@@ -196,27 +186,32 @@ func TestColumnsConfig(t *testing.T) {
 	}
 }
 
-func TestAgentTimeColumnIsReadAsStatus(t *testing.T) {
+func TestGlyphsConfig(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	path, err := configPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Configs written before the time moved into Status still list it.
-	if err := atomicWrite(path, []byte("[columns]\nagents = [\"status\", \"time\", \"title\"]\nworktrees = [\"worktree\", \"age\"]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	config, err := loadConfig()
-	if err != nil || strings.Join(config.columns[tabAgents], ",") != "status,title" || strings.Join(config.columns[tabWorktrees], ",") != "worktree,age" {
-		t.Fatalf("columns = %v, %v", config.columns, err)
-	}
-	// A layout that only listed the time keeps it, as Status in the same place.
-	for agents, want := range map[string]string{`["title", "time"]`: "title,status", `["time"]`: "status"} {
-		if err := atomicWrite(path, []byte("[columns]\nagents = "+agents+"\n"), 0o600); err != nil {
+	for data, want := range map[string]glyphSet{
+		"":                       glyphsUnicode,
+		"glyphs = \"nerd\"\n":    glyphsNerd,
+		"glyphs = \"ASCII\"\n":   glyphsASCII,
+		"glyphs = \"unicode\"\n": glyphsUnicode,
+		"nerdfont = true\n":      glyphsNerd,
+		"nerdfont = false\n":     glyphsASCII,
+		"glyphs = \"unicode\"\nnerdfont = true\n": glyphsUnicode, // glyphs wins over the older key
+	} {
+		if err := atomicWrite(path, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if config, err = loadConfig(); err != nil || strings.Join(config.columns[tabAgents], ",") != want {
-			t.Fatalf("agents %s = %v, %v", agents, config.columns[tabAgents], err)
+		if config, err := loadConfig(); err != nil || config.glyphs != want {
+			t.Errorf("%q glyphs = %q, %v; want %q", data, config.glyphs.label(), err, want.label())
 		}
+	}
+	if err := atomicWrite(path, []byte("glyphs = \"emoji\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), `invalid glyphs "emoji"`) {
+		t.Fatalf("invalid glyphs error = %v", err)
 	}
 }

@@ -108,7 +108,7 @@ printf '%%7\0374321\037%s\037Pi\037$1\037dev\037@2\037feature\037pi\037%s\0372\0
 		}
 		// The dashboard confirmation finds the same pane before any key is pressed.
 		model := newDashboard(repo)
-		model.tab = tabWorktrees
+		model.tab = tabTree
 		command := model.beginRemove(item{kind: "worktree", target: worktree, cwd: worktree, branch: "feature"})
 		if msg, ok := command().(removeChangesMsg); !ok || msg.err != nil || len(msg.panes) != 1 || msg.panes[0].ID != "%7" {
 			t.Fatalf("confirmation check = %#v", msg)
@@ -472,24 +472,20 @@ func TestOpenPullRequestCommand(t *testing.T) {
 func TestDashboardWorktreeActionModes(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/test,1,0")
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 120, 30, 1
+	model.width, model.height, model.tab = 120, 30, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 	model.index = 1
+	if selected, _ := model.selected(); selected.target != "/feature" {
+		t.Fatalf("row 1 = %q, want the launch project's row first", selected.target)
+	}
 	footer := ansi.Strip(model.renderFooter(120))
-	for _, expected := range []string{"↵ Open", "a Add", "A Agent", "r Remove"} {
+	for _, expected := range []string{"↵ open shell", "c new agent", "d diff", "␣ actions", "? keys"} {
 		if !strings.Contains(footer, expected) {
 			t.Fatalf("worktree footer missing %q: %s", expected, footer)
 		}
 	}
-	if strings.Contains(footer, "o Open") {
-		t.Fatalf("worktree footer repeats Open: %s", footer)
-	}
-	// Theme is the first item dropped when the footer is crowded.
-	if wide := ansi.Strip(model.renderFooter(140)); !strings.Contains(wide, "t Theme") {
-		t.Fatalf("wide worktree footer missing t Theme: %s", wide)
-	}
-	if strings.Contains(footer, "Refresh") {
-		t.Fatalf("worktree footer still shows refresh: %s", footer)
+	if strings.Contains(footer, "refresh") || strings.Contains(footer, "theme") {
+		t.Fatalf("worktree footer shows a removed key: %s", footer)
 	}
 
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
@@ -499,7 +495,7 @@ func TestDashboardWorktreeActionModes(t *testing.T) {
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(dashboardModel)
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	model = updated.(dashboardModel)
 	if model.action != actionRemoveWorktree || model.actionTarget.cwd != "/feature" {
 		t.Fatalf("remove mode = %#v target=%#v", model.action, model.actionTarget)
@@ -509,17 +505,17 @@ func TestDashboardWorktreeActionModes(t *testing.T) {
 	if model.action != actionNone {
 		t.Fatal("remove cancellation did not close confirmation")
 	}
-	model.tab, model.index = 1, 0
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	model.index = 0
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	model = updated.(dashboardModel)
 	if model.action != actionNone || model.err != nil {
 		t.Fatal("primary worktree removal was exposed")
 	}
-	model.tab, model.err = 0, nil
-	footer = ansi.Strip(model.renderFooter(120))
-	// The agent footer keeps what you do to an agent; scope shows only when narrowed.
-	if strings.Contains(footer, "Scope") || strings.Contains(footer, "t Theme") || !strings.Contains(footer, "/ Filter") || !strings.Contains(footer, "? Help") || strings.Contains(footer, "Refresh") {
-		t.Fatalf("agent footer = %s", footer)
+	// The old r key no longer removes anything.
+	model.index = 1
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if model = updated.(dashboardModel); model.action != actionNone {
+		t.Fatalf("r started %v", model.action)
 	}
 }
 
@@ -548,7 +544,7 @@ func TestSuccessfulNavigationQuitsDashboard(t *testing.T) {
 
 func TestWorktreeRebaseAndMergeMenuActions(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 100, 20, tabWorktrees
+	model.width, model.height, model.tab = 100, 20, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 	model.index = 1
 	entries := model.actionMenuEntries()
@@ -557,18 +553,18 @@ func TestWorktreeRebaseAndMergeMenuActions(t *testing.T) {
 		labels[index] = entries[index].label
 	}
 	joined := strings.Join(labels, ",")
-	for _, expected := range []string{"Rebase onto default branch", "Merge into default branch"} {
+	for _, expected := range []string{"rebase onto default", "merge into default"} {
 		if !strings.Contains(joined, expected) {
 			t.Fatalf("worktree actions missing %q: %s", expected, joined)
 		}
 	}
 	model.beginWorktreeOperation(model.worktrees[1], actionRebaseWorktree)
-	if model.action != actionRebaseWorktree || !strings.Contains(ansi.Strip(model.renderPreview(100)), "Conflicts leave the rebase open") {
-		t.Fatalf("rebase confirmation = action %v\n%s", model.action, ansi.Strip(model.renderPreview(100)))
+	if model.action != actionRebaseWorktree || !strings.Contains(previewText(model), "Conflicts leave the rebase open") {
+		t.Fatalf("rebase confirmation = action %v\n%s", model.action, previewText(model))
 	}
 	model.action = actionNone
 	model.beginWorktreeOperation(model.worktrees[1], actionMergeWorktree)
-	preview := ansi.Strip(model.renderPreview(100))
+	preview := previewText(model)
 	if !strings.Contains(preview, "Will merge feature") || !strings.Contains(preview, "Fast-forward only") || strings.Contains(preview, "Squash") {
 		t.Fatalf("native merge confirmation = %s", preview)
 	}
@@ -581,15 +577,15 @@ func TestDestructiveActionsUseEnterConfirmation(t *testing.T) {
 		key    string
 		label  string
 	}{
-		{"remove worktree", actionRemoveWorktree, "r", "Remove"},
-		{"cleanup worktree", actionCleanupWorktree, "x", "Clean up"},
-		{"rebase worktree", actionRebaseWorktree, "b", "Rebase"},
-		{"merge worktree", actionMergeWorktree, "m", "Merge"},
+		{"remove worktree", actionRemoveWorktree, "r", "remove"},
+		{"cleanup worktree", actionCleanupWorktree, "e", "erase"},
+		{"rebase worktree", actionRebaseWorktree, "r", "rebase"},
+		{"merge worktree", actionMergeWorktree, "m", "merge"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			model := newDashboard("/repo")
-			model.width, model.height, model.action, model.tab = 100, 20, test.action, tabWorktrees
+			model.width, model.height, model.action, model.tab = 100, 20, test.action, tabTree
 			model.actionTarget = item{kind: "worktree", title: "dev", branch: "feature", cwd: "/feature"}
 			model.removeChanges = &worktreeChanges{}
 
@@ -597,10 +593,10 @@ func TestDestructiveActionsUseEnterConfirmation(t *testing.T) {
 			if preview := promptText(model, false); strings.Contains(preview, "Enter") || strings.Contains(preview, "Esc") {
 				t.Fatalf("confirmation preview repeats keys: %q", preview)
 			}
-			if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "Enter "+test.label+" Esc Cancel") {
+			if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "↵ "+test.label+"  esc cancel") {
 				t.Fatalf("confirmation footer = %q", footer)
 			}
-			// The action's own key never confirms; in a removal it re-checks.
+			// A letter never confirms; r in a removal re-checks.
 			updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(test.key)})
 			if updated.(dashboardModel).action != test.action || (command != nil) != (test.action == actionRemoveWorktree) {
 				t.Fatalf("%s confirmed %s", test.key, test.name)
@@ -615,13 +611,13 @@ func TestDestructiveActionsUseEnterConfirmation(t *testing.T) {
 
 func TestRemovalConfirmationPreviewAndInput(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 100, 20, 1
+	model.width, model.height, model.tab = 100, 20, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 	model.index = 1
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	updated, _ = updated.(dashboardModel).Update(removeChangesMsg{request: updated.(dashboardModel).removeChangesRequest})
 	model = updated.(dashboardModel)
-	preview := ansi.Strip(model.renderPreview(model.width))
+	preview := previewText(model)
 	for _, expected := range []string{"feature", "/feature", " No uncommitted changes", "The branch stays."} {
 		if !strings.Contains(preview, expected) {
 			t.Fatalf("removal preview missing %q:\n%s", expected, preview)
@@ -673,6 +669,11 @@ func branchTestRepo(t *testing.T) (repo, busy string) {
 // promptText is the prompt panel's text without styling.
 func promptText(model dashboardModel, compact bool) string {
 	return ansi.Strip(strings.Join(model.promptLines(compact), "\n"))
+}
+
+// previewText is the preview area, prompt included, drawn full width under the list.
+func previewText(model dashboardModel) string {
+	return ansi.Strip(strings.Join(model.renderPreviewLines(model.width, max(3, model.previewHeight()), false), "\n"))
 }
 
 func TestBranchRefsPlan(t *testing.T) {
@@ -792,11 +793,11 @@ func TestAddWorktreePanelExplainsBranch(t *testing.T) {
 			t.Errorf("panel for %q repeats footer keys: %q", value, panel)
 		}
 		view := ansi.Strip(model.View())
-		if !strings.Contains(view, "Add worktree") || !strings.Contains(view, want[0]) {
+		if !strings.Contains(view, "add worktree") || !strings.Contains(view, want[0]) {
 			t.Errorf("view for %q lacks the add panel:\n%s", value, view)
 		}
 	}
-	for _, verb := range []struct{ value, want string }{{"fresh", "Enter Create"}, {"busy", "Enter Open"}} {
+	for _, verb := range []struct{ value, want string }{{"fresh", "↵ create"}, {"busy", "↵ open"}} {
 		model.actionTextInput.SetValue(verb.value)
 		if footer := ansi.Strip(model.renderFooter(120)); !strings.Contains(footer, verb.want) || ansi.StringWidth(footer) != 120 {
 			t.Errorf("footer for %q = %q", verb.value, footer)
@@ -954,12 +955,12 @@ func TestRemoveWorktreeWithChanges(t *testing.T) {
 
 func TestDirtyRemovalConfirmation(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 100, 20, tabWorktrees
+	model.width, model.height, model.tab = 100, 20, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 	model.index = 1
-	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	if model = updated.(dashboardModel); model.action != actionRemoveWorktree || command == nil {
-		t.Fatalf("r did not start the change check: %v", model.action)
+		t.Fatalf("x did not start the change check: %v", model.action)
 	}
 	press := func(model dashboardModel, key tea.KeyMsg) (dashboardModel, tea.Cmd) {
 		updated, command := model.Update(key)
@@ -984,7 +985,7 @@ func TestDirtyRemovalConfirmation(t *testing.T) {
 	}
 	updated, _ = model.Update(removeChangesMsg{request: model.removeChangesRequest, changes: worktreeChanges{changed: 2, untracked: 1}})
 	model = updated.(dashboardModel)
-	preview := ansi.Strip(model.renderPreview(model.width))
+	preview := previewText(model)
 	footer := ansi.Strip(model.renderFooter(model.width))
 	// The panel explains each choice by the footer's labels, without the keys.
 	for _, want := range []string{" Has 2 changed files and 1 untracked file", "The branch stays.", "Stash    Keeps changes in git stash list", "Discard  Deletes changes; cannot be undone"} {
@@ -995,7 +996,7 @@ func TestDirtyRemovalConfirmation(t *testing.T) {
 	if strings.Contains(promptText(model, false), "Esc") {
 		t.Fatalf("dirty preview repeats footer keys:\n%s", preview)
 	}
-	if !strings.Contains(footer, "s Stash F Discard Esc Cancel") || strings.Contains(footer, "Enter") {
+	if !strings.Contains(footer, "s stash  F discard  esc cancel") || strings.Contains(footer, "↵") {
 		t.Fatalf("dirty footer = %q", footer)
 	}
 	// Habitual Enter and lowercase f never discard work.
@@ -1051,7 +1052,7 @@ func TestDirtyRemovalConfirmation(t *testing.T) {
 	if want := " Open in 2 tmux panes\n  dev:3.1 (editor)\n  dev:3.2 (editor)\n  Close them, then press r again."; !strings.Contains(preview, want) || strings.Contains(preview, "Esc") {
 		t.Fatalf("pane-blocked preview = %q, want %q and no keys", preview, want)
 	}
-	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "Remove feature?  Esc Cancel") || strings.Contains(footer, "Stash") || strings.Contains(footer, "Enter") || strings.Contains(footer, "Close") {
+	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "Remove feature?") || !strings.Contains(footer, "esc cancel") || strings.Contains(footer, "stash") || strings.Contains(footer, "↵") || strings.Contains(footer, "close") {
 		t.Fatalf("pane-blocked footer = %q", footer)
 	}
 	for _, key := range []tea.KeyMsg{enter, stash, discard} {

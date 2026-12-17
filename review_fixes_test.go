@@ -37,7 +37,7 @@ func TestJumpToClosedPaneReportsClosed(t *testing.T) {
 
 func TestBackgroundActionResultKeepsOpenPrompt(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 100, 20, tabWorktrees
+	model.width, model.height, model.tab = 100, 20, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 	model.beginRemove(model.worktrees[0])
 	model.removeChanges = &worktreeChanges{}

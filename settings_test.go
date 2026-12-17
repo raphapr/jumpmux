@@ -11,6 +11,7 @@ import (
 
 func TestDashboardScope(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if err := saveScopeMode(scopeSession); err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +34,16 @@ func TestDashboardScope(t *testing.T) {
 		t.Fatalf("session scope = %#v", model.agents)
 	}
 
+	// s alone no longer changes the scope; it is v s, in the view card.
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	if got := updated.(dashboardModel); got.scope != scopeSession {
+		t.Fatal("s changed the scope directly")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if menu := updated.(dashboardModel); !menu.actionMenu || menu.menu != menuKindView {
+		t.Fatal("v did not open the view card")
+	}
+	updated, _ = updated.(dashboardModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
 	got := updated.(dashboardModel)
 	config, err = loadConfig()
 	if err != nil {
@@ -48,13 +58,14 @@ func TestPerTabPreviewVisibility(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 80, 20
 	model.previewEnabled = [tabCount]bool{true, false, false}
-	model.tab = tabAgents
+	model.tab = tabTree
+	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
 	if model.previewHeight() == 0 {
-		t.Fatal("enabled Agents preview is hidden")
+		t.Fatal("enabled Tree preview is hidden")
 	}
-	for _, tab := range []int{tabWorktrees, tabSessions} {
+	for _, tab := range []int{tabSessions, tabThreads} {
 		model.tab = tab
-		if model.previewHeight() != 0 || model.tableHeight() != model.contentHeight() || strings.Contains(ansi.Strip(model.View()), "Preview") {
+		if model.previewHeight() != 0 || model.tableHeight() != model.contentHeight() || strings.Contains(ansi.Strip(model.View()), "── ") {
 			t.Fatalf("disabled tab %d still renders a preview", tab)
 		}
 	}
@@ -65,13 +76,16 @@ func TestPreviewSize(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	model := newDashboard("/repo")
 	model.width, model.height = 80, 33
-	if model.previewSize != 50 || model.tableHeight() != 15 || model.previewHeight() != 15 {
+	// On the Tree tab the size applies to the sheet a peek opens.
+	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
+	model.peek = true
+	if model.previewSize != 50 || model.tableHeight() != 16 || model.previewHeight() != 15 {
 		t.Fatalf("default split = %d%%, table=%d preview=%d", model.previewSize, model.tableHeight(), model.previewHeight())
 	}
 
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
 	model = updated.(dashboardModel)
-	if model.previewSize != 60 || model.tableHeight() != 12 || model.previewHeight() != 18 || loadPreviewSize() != 60 {
+	if model.previewSize != 60 || model.tableHeight() != 13 || model.previewHeight() != 18 || loadPreviewSize() != 60 {
 		t.Fatalf("grown split = %d%%, table=%d preview=%d", model.previewSize, model.tableHeight(), model.previewHeight())
 	}
 	path, err := settingsPath()

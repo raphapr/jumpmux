@@ -83,12 +83,32 @@ var pullRequestMemory struct {
 	identities map[string]string
 }
 
+// listPullRequests lists a repository's newest pull requests by branch. It
+// serves worktree rows, where one call covers every branch.
 func listPullRequests(repo string) (map[string][]pullRequest, bool) {
-	key := pullRequestCacheKey(repo)
+	return listPullRequestsFor(repo, "")
+}
+
+// listBranchPullRequests lists the pull requests of one branch. An agent row
+// needs only its own, and asking for 100 PRs with their checks per repository
+// took seconds and timed out when several ran at once, which dropped the checks.
+// A fresh repository-wide list already holds the answer.
+func listBranchPullRequests(repo, branch string) (map[string][]pullRequest, bool) {
+	if values, ok := pullRequestMemoryPeek(pullRequestCacheKey(repo)); ok {
+		return values, true
+	}
+	return listPullRequestsFor(repo, branch)
+}
+
+func listPullRequestsFor(repo, head string) (map[string][]pullRequest, bool) {
+	key, limit := pullRequestCacheKey(repo), "100"
+	if head != "" {
+		key, limit = key+"\x00"+head, "20"
+	}
 	values, cached, ready := pullRequestMemoryStart(key)
 	if ready != nil {
 		<-ready
-		return listPullRequests(repo)
+		return listPullRequestsFor(repo, head)
 	}
 	if cached {
 		return values, values != nil
@@ -102,7 +122,11 @@ func listPullRequests(repo string) (map[string][]pullRequest, bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), pullRequestQueryTimeout)
 		defer cancel()
 		list := func(state string) ([]byte, error) {
-			cmd := boundedCommand(ctx, "gh", "pr", "list", "--state", state, "--limit", "100", "--json", fields)
+			args := []string{"pr", "list", "--state", state, "--limit", limit, "--json", fields}
+			if head != "" {
+				args = append(args, "--head", head)
+			}
+			cmd := boundedCommand(ctx, "gh", args...)
 			cmd.Dir = repo
 			return cmd.Output()
 		}
@@ -113,7 +137,7 @@ func listPullRequests(repo string) (map[string][]pullRequest, bool) {
 		// A full page of the newest PRs can leave out an older open one, so open PRs
 		// are then listed apart. shortcut: merged PRs older than the newest 100 are missed.
 		var page []json.RawMessage
-		if json.Unmarshal(all, &page) != nil || len(page) < 100 {
+		if head != "" || json.Unmarshal(all, &page) != nil || len(page) < 100 {
 			return all, nil, false
 		}
 		open, err := list("open")
@@ -181,6 +205,14 @@ func pullRequestMemoryStart(key string) (map[string][]pullRequest, bool, <-chan 
 	entry.ready = make(chan struct{})
 	pullRequestMemory.values[key] = entry
 	return nil, false, nil
+}
+
+// pullRequestMemoryPeek returns a fresh cached list without starting a lookup.
+func pullRequestMemoryPeek(key string) (map[string][]pullRequest, bool) {
+	pullRequestMemory.Lock()
+	defer pullRequestMemory.Unlock()
+	entry, ok := pullRequestMemory.values[key]
+	return entry.values, ok && entry.values != nil && time.Now().Before(entry.expires)
 }
 
 func pullRequestMemoryFinish(key string, values map[string][]pullRequest, ttl time.Duration) {

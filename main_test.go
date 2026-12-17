@@ -39,7 +39,7 @@ func TestMainHelpAndRemovedDashboardSelectors(t *testing.T) {
 		return command.CombinedOutput()
 	}
 	help, err := run("--help")
-	if err != nil || strings.Contains(string(help), "--session") || strings.Contains(string(help), "jumpmux <agents|worktrees|sessions>") || !strings.Contains(string(help), "--tab <agents|worktrees|sessions|history>") || !strings.Contains(string(help), "--yes for non-interactive use") {
+	if err != nil || strings.Contains(string(help), "--session") || strings.Contains(string(help), "jumpmux <agents|worktrees|sessions>") || !strings.Contains(string(help), "--tab <tree|sessions|history>") || !strings.Contains(string(help), "--yes for non-interactive use") {
 		t.Fatalf("help = %q, %v", help, err)
 	}
 	for _, args := range []string{"agents", "worktrees", "sessions", "--session", "-s"} {
@@ -52,14 +52,16 @@ func TestMainHelpAndRemovedDashboardSelectors(t *testing.T) {
 
 func TestDashboardTab(t *testing.T) {
 	for name, want := range map[string]int{
-		"agents": tabAgents, "worktrees": tabWorktrees, "sessions": tabSessions, "history": tabThreads,
+		"tree": tabTree, "sessions": tabSessions, "history": tabThreads,
+		// The replaced tabs' names still open the Tree tab, so old key bindings work.
+		"agents": tabTree, "worktrees": tabTree,
 	} {
 		got, err := dashboardTab(name)
 		if err != nil || got != want {
 			t.Fatalf("dashboardTab(%q) = %d, %v", name, got, err)
 		}
 	}
-	if _, err := dashboardTab("other"); err == nil || !strings.Contains(err.Error(), "agents, worktrees, sessions, or history") {
+	if _, err := dashboardTab("other"); err == nil || !strings.Contains(err.Error(), "tree, sessions, or history") {
 		t.Fatalf("invalid tab error is not plural canonical: %v", err)
 	}
 }
@@ -71,20 +73,20 @@ func TestContextJSON(t *testing.T) {
 		{kind: "worktree", target: "/repo", title: "feature", cwd: "/repo", pane: "%2"},
 		{kind: "tmux-session", target: "dev", title: "dev", cwd: "/dev", muxSessionID: "$1", tmuxWindows: 2},
 	})
-	if len(entries) != 3 || entries[0].ID != "%1" || entries[0].Icon != workingIcon || entries[1].Name != "feature" || entries[2].Name != "dev" || entries[2].Path != "/dev" {
+	if len(entries) != 3 || entries[0].ID != "%1" || entries[0].Icon != dashboardIcon(workingIcon, "W") || entries[1].Name != "feature" || entries[2].Name != "dev" || entries[2].Path != "/dev" {
 		t.Fatalf("context JSON = %#v", entries)
 	}
 }
 
 func TestContextJSONCompletionAndQuestionIcons(t *testing.T) {
 	t.Setenv("JUMPMUX_PLAIN", "")
-	defer func() { nerdFontEnabled = true }()
-	nerdFontEnabled = false
+	defer func() { glyphMode = glyphsUnicode }()
+	glyphMode = glyphsASCII
 	entries := contextJSON([]item{{kind: "session", status: "done", seen: true}, {kind: "session", status: "done"}, {kind: "session", status: "question"}})
 	if entries[0].Icon != "D" || entries[1].Icon != "D U" || entries[2].Icon != "?" || entries[2].Status != "question" || entries[2].Attention != "question" {
 		t.Fatalf("plain agent icons = %#v", entries)
 	}
-	nerdFontEnabled = true
+	glyphMode = glyphsNerd
 	entries = contextJSON([]item{{kind: "session", status: "done", seen: true}, {kind: "session", status: "done"}, {kind: "session", status: "question"}})
 	if entries[0].Icon != doneIcon || entries[1].Icon != doneIcon+" "+unseenAgentIcon || entries[2].Icon != questionIcon {
 		t.Fatalf("Nerd Font agent icons = %#v", entries)
@@ -92,8 +94,8 @@ func TestContextJSONCompletionAndQuestionIcons(t *testing.T) {
 }
 
 func TestSessionIconPrecedenceAcrossContext(t *testing.T) {
-	defer func() { nerdFontEnabled = true }()
-	nerdFontEnabled = false
+	defer func() { glyphMode = glyphsUnicode }()
+	glyphMode = glyphsASCII
 	items := []item{
 		{kind: "tmux-session", title: "live", sessionSource: "config", muxSessionID: "$1"},
 		{kind: "tmux-session", title: "configured", sessionSource: "config"},

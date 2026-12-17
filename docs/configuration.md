@@ -5,20 +5,15 @@ jumpmux reads `$XDG_CONFIG_HOME/jumpmux/config.toml`, which defaults to `~/.conf
 ```toml
 theme = "default"
 default_scope = "all"
-nerdfont = true
+glyphs = "unicode"
 
 [preview]
-agents = true
-worktrees = true
+tree = true
 sessions = true
 history = true
 
 [history]
 exclude = ['/\.orca/bots/']
-
-[columns]
-agents = ["number", "project", "branch", "git", "pr", "where", "status", "title"]
-worktrees = ["number", "project", "worktree", "git", "pr", "mux", "age", "agent"]
 
 [sessions]
 exclude = []
@@ -34,13 +29,11 @@ command = ["pi", "--name", "{branch}", "@{prompt_file}"]
 name_command = ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--offline"]
 ```
 
-- `theme` accepts any scheme listed in [Themes and fonts](dashboard.md#themes-and-fonts).
+- `theme` accepts any scheme listed in [Themes and glyphs](dashboard.md#themes-and-glyphs).
 - `default_scope` accepts `all` or `session`.
-- `nerdfont` accepts `true` or `false` and defaults to `true`.
-- `[preview]` controls the preview panel independently for `agents`, `worktrees`, `sessions`, and `history`. Each defaults to `true`.
-- `[columns]` sets which columns the Agents and Worktrees tables show, in display order. The values above are the defaults. A column left out is hidden and gives its width to the other columns; a repeated column is ignored, and an empty list uses the defaults. An unknown name is an error. Hiding `number` keeps the `1`–`9` jump keys. `title` and `agent` take the width left over wherever they are placed; without them, the spare width stays at the end of the row. The Sessions table is fixed.
-  - Agents: `number`, `project`, `branch`, `git`, `pr`, `where`, `status`, `title`. The older `time` name is read as `status`, since Status now shows the time.
-  - Worktrees: `number`, `project`, `worktree`, `git`, `pr`, `mux`, `age`, `agent`.
+- `glyphs` accepts `unicode`, `nerd`, or `ascii` and defaults to `unicode`, which needs no special font. The older `nerdfont` key is still read when `glyphs` is not set: `true` means `nerd`, `false` means `ascii`.
+- `[preview]` controls the automatic preview of `tree`, `sessions`, and `history`. Each defaults to `true`. On Tree, the preview takes only rows the list does not use, or sits beside the list from 160 columns; `p` peeks with it off.
+- Older files may still hold `[preview] agents`, `[preview] worktrees`, and `[columns]`. jumpmux reads them so the file loads, and ignores them: the Tree tab replaced the Agents and Worktrees tables and has fixed columns.
 - `history.exclude` hides Pi sessions from the [History](dashboard.md#history) tab and `jumpmux history list`. Each regular expression is matched against the session's folder and its title, so `'/\.orca/bots/'` hides scheduled bot runs. Default: none.
 - `sessions.exclude` accepts regular expressions. Use `^name$` for an exact match.
 - `sessions.discovery_command` runs the first array value as an executable and passes the rest as arguments. The command must print one absolute, existing directory per line. jumpmux expands a leading `~` in the executable path and runs the command without a shell. If the command fails, configured and live sessions still load and the error appears in the footer.
@@ -54,6 +47,8 @@ name_command = ["pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--
 
 jumpmux uses native Git for worktree actions. It creates branches under `<repo>__worktrees/` from the local default branch and keeps branches after worktree removal. Existing `worktree_backend` settings are no longer supported; remove that key from the configuration file.
 
-The `t` and `s` keys save `theme` and `default_scope`. jumpmux validates the configuration before mutations and asks for confirmation before removal. It rejects the primary worktree and worktrees used by tmux panes. Locked and prunable worktrees have separate indicators. You can remove an unlocked stale record from the action menu; other stale records stay.
+`v t`, `v s`, and `v g` save `theme`, `default_scope`, and `glyphs`, and `Ctrl+t` or `v p` saves the tab's `[preview]` key. Write `[preview]` as a table: jumpmux cannot save into an inline table or dotted keys, and says so. jumpmux validates the configuration before mutations and asks for confirmation before removal. It rejects the primary worktree and worktrees used by tmux panes. Locked and prunable worktrees have separate indicators. You can erase an unlocked stale record with `Space e`; other stale records stay.
 
 Earlier macOS releases read `~/Library/Application Support/jumpmux/config.toml`. If you have that file, move it to `~/.config/jumpmux/config.toml`.
+
+The Tree tab's board, row density, filter, repository scope, and folded projects, and the preview size, are not configuration. jumpmux keeps them between runs in `$XDG_STATE_HOME/jumpmux/settings.json`, by default `~/.local/state/jumpmux/settings.json`. Delete the file to start from the defaults.

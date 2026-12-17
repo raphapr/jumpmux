@@ -7,31 +7,23 @@ Inspired by [workmux](https://github.com/raine/workmux) and [sesh](https://githu
 ## Features
 
 <details>
-<summary><strong>Agents</strong></summary>
+<summary><strong>Tree</strong></summary>
 
-Open Pi panes with Project, Branch, Git, PR, Where, Status, and Title columns. Idle agents are dim, so the ones that work or need you stand out.
-
-![Agents tab showing Pi agent status and a live pane preview](docs/images/agents.png)
+See every Pi agent and worktree in one list, one row each, grouped by project. A shape marks each agent's state, so the agents that ask or finished stand out without color or a special font. Filter to the agents that need you, fold projects, switch to a three-column board, peek at a pane, send an agent a message, or comment on its diff. `Space` shows the row's actions and `:` finds any action by name.
 
 </details>
 
 <details>
-<summary><strong>Worktrees</strong></summary>
+<summary><strong>History</strong></summary>
 
-Find any past Pi session in the History tab: search titles, first prompts, and last replies, then resume or fork it in its project's tmux session.
-
-View worktrees from the current repository with Project, Worktree, Git, PR, Mux, Age, and Agent columns.
-
-![Worktrees tab showing repository status and Git history](docs/images/worktrees.png)
+Find any past Pi session: search titles, first prompts, and last replies, then resume or fork it in its project's tmux session.
 
 </details>
 
 <details>
 <summary><strong>Sessions</strong></summary>
 
-Browse configured locations, discovered repositories, and live tmux sessions with Session, Path, Agent, Windows, and Last-attached columns.
-
-![Sessions tab showing configured and live tmux sessions](docs/images/sessions.png)
+Search configured locations, discovered repositories, live tmux sessions, and uncloned GitHub repositories, with the state of each session's agents.
 
 </details>
 

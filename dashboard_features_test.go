@@ -67,7 +67,11 @@ func TestAgentJumpNumbersStayWithAgentsWhenRowsResort(t *testing.T) {
 		if index < 0 {
 			t.Fatalf("agent %s is not listed", pane)
 		}
-		return strings.Fields(ansi.Strip(model.tableRow(rows[index], index, model.width, model.columns(model.width, rows)))[2:])[0]
+		line := ansi.Strip(treeLine(model, rows[index], index, model.width))
+		if digit := fmt.Sprint(model.jumpNumber(rows[index], index)); !strings.Contains(string([]rune(line)[:4]), digit) {
+			t.Fatalf("agent %s row %q lacks its number %s", pane, line, digit)
+		}
+		return fmt.Sprint(model.jumpNumber(rows[index], index))
 	}
 
 	load("a", "b", "c")
@@ -106,9 +110,9 @@ func TestFilterIsFuzzyOnEveryTab(t *testing.T) {
 		tab         int
 		query, want string
 	}{
-		{tabAgents, "hlmch", "%1"},
-		{tabAgents, "labs:4", "%2"},
-		{tabWorktrees, "fxrev", "/wt"},
+		{tabTree, "hlmch", "%1"},
+		{tabTree, "labs:4", "%2"},
+		{tabTree, "fxrev", "/wt"},
 		{tabSessions, "nvcf", "nvim-conf"},
 	} {
 		model.tab, model.query = test.tab, test.query
@@ -231,10 +235,10 @@ func TestDiffKeysToggleBaseAndJumpBetweenFiles(t *testing.T) {
 	}
 
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab, model.diff = 100, 10, tabWorktrees, true
+	model.width, model.height, model.tab, model.diff = 100, 10, tabTree, true
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "feature"}}
 	model.preview = previewData{target: "/repo", title: "WIP", lines: lines}
-	if footer := ansi.Strip(model.View()); !strings.Contains(footer, "b Branch diff") || !strings.Contains(footer, "[/] File") {
+	if footer := ansi.Strip(model.View()); !strings.Contains(footer, "b branch diff") || !strings.Contains(footer, "[/] file") {
 		t.Fatalf("diff footer lacks the new keys:\n%s", footer)
 	}
 	updated, _ := model.Update(runeKey(']'))
@@ -265,9 +269,9 @@ func TestDiffKeysToggleBaseAndJumpBetweenFiles(t *testing.T) {
 }
 
 func TestActionMenuClickRunsEntry(t *testing.T) {
-	for _, width := range []int{120, 80} { // sidebar, then stacked panel
+	for _, width := range []int{120, 80} {
 		model := newDashboard("/repo")
-		model.width, model.height, model.tab = width, 24, tabWorktrees
+		model.width, model.height, model.tab = width, 24, tabTree
 		model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 		model.index = 1
 		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeySpace})
@@ -277,12 +281,12 @@ func TestActionMenuClickRunsEntry(t *testing.T) {
 		}
 		x, y := -1, -1
 		for row, line := range strings.Split(ansi.Strip(model.View()), "\n") {
-			if column := strings.Index(line, "[d] View diff"); column >= 0 {
+			if column := strings.Index(line, "d diff"); column >= 0 {
 				x, y = ansi.StringWidth(line[:column]), row
 			}
 		}
 		if y < 0 {
-			t.Fatalf("width %d: menu does not show View diff:\n%s", width, ansi.Strip(model.View()))
+			t.Fatalf("width %d: menu does not show d diff:\n%s", width, ansi.Strip(model.View()))
 		}
 		click := tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
 
@@ -300,7 +304,7 @@ func TestActionMenuClickRunsEntry(t *testing.T) {
 
 	// A confirmation ignores the mouse, so a stray click cannot remove anything.
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 120, 24, tabAgents
+	model.width, model.height, model.tab = 120, 24, tabTree
 	model.agents = []item{{kind: "session", target: "%1", pane: "%1", cwd: "/repo"}}
 	model.action, model.actionTarget = actionRemoveAgent, model.agents[0]
 	for y := range model.height {
@@ -322,47 +326,46 @@ func TestSessionsShowAgentAttention(t *testing.T) {
 		{kind: "tmux-session", target: "ops", title: "ops", cwd: "/ops", muxSessionID: "$2"},
 		{kind: "tmux-session", target: "idle", title: "idle", cwd: "/idle", sessionSource: "config"},
 	}
-	if view := ansi.Strip(model.renderTable(model.width)); strings.Contains(view, "Agent") {
-		t.Fatalf("Agent column shown without agents:\n%s", view)
-	}
+	before := strings.Split(ansi.Strip(strings.Join(model.renderList(model.width, 3), "\n")), "\n")
 	model.allAgents = []item{
 		{kind: "session", target: "%1", status: "question", muxSessionID: "$1", updated: model.now},
 		{kind: "session", target: "%2", status: "working", muxSessionID: "$1", updated: model.now},
 		{kind: "session", target: "%3", status: "done", muxSessionID: "$2", updated: model.now},
 	}
-	lines := strings.Split(ansi.Strip(model.renderTable(model.width)), "\n")
-	if !strings.Contains(lines[0], "Agent") {
-		t.Fatalf("header lacks the Agent column: %q", lines[0])
-	}
-	for row, want := range map[int]string{1: "? +1", 2: "D U", 3: " - "} {
-		if !strings.Contains(lines[row], want) {
-			t.Fatalf("session row %q lacks agent status %q", lines[row], want)
+	// Each live session shows the marks of its agents, in plain text here.
+	lines := strings.Split(ansi.Strip(strings.Join(model.renderList(model.width, 3), "\n")), "\n")
+	for row, want := range map[int]string{0: " ?W ", 1: " * "} {
+		if !strings.Contains(lines[row], want) || strings.Contains(before[row], want) {
+			t.Fatalf("session row %q lacks agent marks %q", lines[row], want)
 		}
 	}
+	if lines[2] != before[2] {
+		t.Fatalf("a session without agents changed: %q", lines[2])
+	}
 	for _, line := range lines {
-		if width := ansi.StringWidth(line); width > model.width {
+		if width := ansi.StringWidth(line); width != model.width {
 			t.Fatalf("session row is %d wide: %q", width, line)
 		}
 	}
 	model.width = 70
-	if view := ansi.Strip(model.renderTable(model.width)); strings.Contains(view, "Agent") {
-		t.Fatalf("narrow Sessions table kept the Agent column:\n%s", view)
+	if view := ansi.Strip(strings.Join(model.renderList(model.width, 3), "\n")); strings.Contains(view, "?W") {
+		t.Fatalf("narrow Sessions list kept the agent marks:\n%s", view)
 	}
 }
 
 func TestNextAttentionKeyOpensWaitingAgent(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/tmux-test,1,0")
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 140, 24, tabAgents
+	model.width, model.height, model.tab = 140, 24, tabTree
 	model.agents = []item{{kind: "session", target: "%1", pane: "%1", status: "working"}, {kind: "session", target: "%2", pane: "%2", status: "done", seen: true}}
 	if updated, command := model.Update(runeKey('n')); command != nil || updated.(dashboardModel).action != actionNone {
 		t.Fatal("n acted although no agent needs attention")
 	}
-	if footer := ansi.Strip(model.renderFooter(model.width)); strings.Contains(footer, "n Next") {
+	if footer := ansi.Strip(model.renderFooter(model.width)); strings.Contains(footer, "n next") {
 		t.Fatalf("footer offers Next without a waiting agent: %q", footer)
 	}
 	model.agents[1].seen = false
-	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "n Next") {
+	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "n next") {
 		t.Fatalf("footer does not offer Next: %q", footer)
 	}
 	updated, command := model.Update(runeKey('n'))
@@ -401,14 +404,24 @@ func TestFetchUpdatesRemoteBranchesAndReportsProgress(t *testing.T) {
 	}
 
 	model := newDashboard(clone)
-	model.width, model.height, model.tab, model.focused = 120, 24, tabWorktrees, true
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	model.width, model.height, model.tab, model.focused = 120, 24, tabTree, true
 	model.worktrees = []item{{kind: "worktree", target: clone, cwd: clone, branch: "main", gitLoaded: true}}
-	updated, command := model.Update(runeKey('f'))
-	model = updated.(dashboardModel)
-	if command == nil || !model.fetching || !strings.Contains(ansi.Strip(model.renderHeader(model.width)), "fetching") {
-		t.Fatalf("f did not start a visible fetch: fetching=%v", model.fetching)
+	// f is the filter now; the fetch is s in the Space card.
+	if updated, _ := model.Update(runeKey('f')); updated.(dashboardModel).fetching {
+		t.Fatal("f started a fetch")
 	}
-	if _, second := model.Update(runeKey('f')); second != nil {
+	if updated, command := model.Update(runeKey('s')); command != nil || updated.(dashboardModel).fetching {
+		t.Fatal("s alone started a fetch")
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	updated, command := updated.(dashboardModel).Update(runeKey('s'))
+	model = updated.(dashboardModel)
+	if command == nil || !model.fetching || model.actionMenu || !strings.Contains(ansi.Strip(model.renderHeader(model.width)), "fetching") {
+		t.Fatalf("Space s did not start a visible fetch: fetching=%v", model.fetching)
+	}
+	again, _ := model.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if _, second := again.(dashboardModel).Update(runeKey('s')); second != nil {
 		t.Fatal("a second fetch started while one was running")
 	}
 	result, ok := command().(worktreeActionMsg)
@@ -504,23 +517,31 @@ func TestRemoveMergedWorktreeChecksPullRequestChangesAndBranch(t *testing.T) {
 func TestRemoveMergedPromptSkipsDirtyWorktreesAndConfirms(t *testing.T) {
 	repo, worktrees, _ := mergedTestRepo(t)
 	model := newDashboard(repo)
-	model.width, model.height, model.tab = 120, 30, tabWorktrees
+	model.width, model.height, model.tab = 120, 30, tabTree
 	model.worktrees = []item{{kind: "worktree", target: repo, cwd: repo, repo: repo, branch: "main", primary: true}, worktrees["done"], worktrees["moved"], worktrees["dirty"], worktrees["open"]}
-	if labels := fmt.Sprint(model.actionMenuEntries()); !strings.Contains(labels, "Remove merged worktrees (3)") {
-		t.Fatalf("action menu = %s", labels)
+	if labels := fmt.Sprint(model.paletteEntries()); !strings.Contains(labels, "remove merged worktrees (3)") {
+		t.Fatalf("palette = %s", labels)
 	}
 	protected := model
 	protected.worktrees = []item{model.worktrees[0], func() item { current := worktrees["done"]; current.current = true; return current }()}
-	if updated, command := protected.Update(runeKey('X')); command != nil || updated.(dashboardModel).action != actionNone {
-		t.Fatal("X offered to remove the current worktree")
+	if labels := fmt.Sprint(protected.paletteEntries()); strings.Contains(labels, "remove merged") {
+		t.Fatalf("palette offers to remove the current worktree: %s", labels)
+	}
+	if updated, command := protected.executeAction(menuRemoveMerged); command != nil || updated.(dashboardModel).action != actionNone || updated.(dashboardModel).err == nil {
+		t.Fatal("the current worktree was offered for removal")
 	}
 
-	updated, command := model.Update(runeKey('X'))
+	// The palette runs it by name.
+	updated, _ := model.Update(runeKey(':'))
+	for _, letter := range "merged" {
+		updated, _ = updated.(dashboardModel).Update(runeKey(letter))
+	}
+	updated, command := updated.(dashboardModel).Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(dashboardModel)
 	if command == nil || model.action != actionRemoveMerged || !model.confirming() {
-		t.Fatalf("X did not open the prompt: action=%d", model.action)
+		t.Fatalf("the palette did not open the prompt: action=%d", model.action)
 	}
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "Checking for changes") || strings.Contains(view, "Enter Remove") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "Checking for changes") || strings.Contains(view, "↵ remove") {
 		t.Fatalf("prompt offered keys before the checks finished:\n%s", view)
 	}
 	if updated, early := model.Update(tea.KeyMsg{Type: tea.KeyEnter}); early != nil || updated.(dashboardModel).action != actionRemoveMerged {
@@ -529,7 +550,7 @@ func TestRemoveMergedPromptSkipsDirtyWorktreesAndConfirms(t *testing.T) {
 	updated, _ = model.Update(command())
 	model = updated.(dashboardModel)
 	view := ansi.Strip(model.View())
-	for _, want := range []string{"Remove merged worktrees", "done #1", "moved #2", "dirty #3: skipped, has 1 untracked file", "Remove 2 merged?", "Enter Remove", "D +Branch", "Esc Cancel"} {
+	for _, want := range []string{"remove merged worktrees", "done #1", "moved #2", "dirty #3: skipped, has 1 untracked file", "Remove 2 merged worktrees?", "↵ remove", "D + branches", "esc cancel"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("prompt misses %q:\n%s", want, view)
 		}
@@ -614,7 +635,7 @@ func TestWorktreeScopeListsOtherRepositories(t *testing.T) {
 
 func TestWorktreeScopeToggle(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 120, 24, tabWorktrees
+	model.width, model.height, model.tab = 120, 24, tabTree
 	model.worktreesLoaded = true
 	model.allAgents = []item{{kind: "session", target: "%1", cwd: "/other"}, {kind: "session", target: "%2", cwd: "/other"}}
 	model.sessions = []item{{kind: "tmux-session", target: "api", cwd: "/api", sessionSource: "config"}, {kind: "tmux-session", target: "found", cwd: "/found", sessionSource: "discovered"}}
@@ -622,43 +643,42 @@ func TestWorktreeScopeToggle(t *testing.T) {
 	if roots := model.worktreeRoots(); roots != nil {
 		t.Fatalf("one-repository scope lists other directories: %q", roots)
 	}
-	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "s Scope (Repo)") {
-		t.Fatalf("footer = %q", footer)
+	if header := ansi.Strip(model.renderHeader(model.width)); strings.Contains(header, "all repos") {
+		t.Fatalf("header = %q", header)
 	}
 
+	press := func(keys ...rune) tea.Cmd {
+		var command tea.Cmd
+		for _, key := range keys {
+			var updated tea.Model
+			updated, command = model.Update(runeKey(key))
+			model = updated.(dashboardModel)
+		}
+		return command
+	}
 	generation := model.worktreeGeneration
-	updated, command := model.Update(runeKey('s'))
-	model = updated.(dashboardModel)
-	if command == nil || !model.worktreeScopeAll || model.worktreeGeneration == generation {
-		t.Fatal("s did not reload the worktrees for every repository")
+	if command := press('v', 'r'); command == nil || !model.worktreeScopeAll || model.worktreeGeneration == generation {
+		t.Fatal("v r did not reload the worktrees for every repository")
 	}
 	if roots := model.worktreeRoots(); !slices.Equal(roots, []string{"/api", "/other"}) {
 		t.Fatalf("all-repositories scope reads %q", roots)
 	}
 	model.worktrees = append(model.worktrees, item{kind: "worktree", target: "/other", cwd: "/other", repo: "/other", branch: "main"})
 	model.index = 1
-	if header := ansi.Strip(model.renderHeader(model.width)); !strings.Contains(header, "[Worktrees 2 · All]") {
+	if header := ansi.Strip(model.renderHeader(model.width)); !strings.Contains(header, "all repos") {
 		t.Fatalf("header = %q", header)
-	}
-	model.notice = "" // the scope notice covers the footer for a moment
-	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "s Scope (All)") {
-		t.Fatalf("footer = %q", footer)
 	}
 	// New worktrees and agents go to the selected row's repository.
 	if repo := model.actionRepo(); repo != "/other" {
 		t.Fatalf("action repository = %q", repo)
 	}
 
-	updated, _ = model.Update(runeKey('s'))
-	model = updated.(dashboardModel)
+	press('v', 'r')
 	if model.worktreeScopeAll || len(model.worktrees) != 1 || model.worktrees[0].target != "/repo" {
 		t.Fatalf("returning to one repository kept other rows: %#v", model.worktrees)
 	}
-
-	outside := newDashboard(t.TempDir())
-	outside.width, outside.height, outside.tab, outside.worktreesLoaded = 120, 24, tabWorktrees, true
-	_, outside.worktreeErr = listWorktreeItems(outside.cwd)
-	if view := ansi.Strip(outside.renderTable(outside.width)); !strings.Contains(view, "s shows all repos") {
-		t.Fatalf("empty state does not offer the wider scope: %q", view)
+	// The cursor stays in range when its row leaves with the other repositories.
+	if _, ok := model.selected(); !ok || model.index != 0 {
+		t.Fatalf("selection after narrowing = %d", model.index)
 	}
 }

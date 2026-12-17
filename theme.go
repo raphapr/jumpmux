@@ -379,6 +379,7 @@ func applyColorScheme(scheme colorScheme) {
 	dashboardBackgroundColor = palette.background
 	dashboardBackgroundEnabled = palette.background.Light != "" || palette.background.Dark != ""
 	selectedColor = palette.selected
+	currentRowColor = palette.currentRow
 	textColor = palette.text
 	dimmedColor = palette.dimmed
 	borderColor = palette.border

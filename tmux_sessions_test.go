@@ -528,7 +528,7 @@ func TestSessionSortOrder(t *testing.T) {
 }
 
 func TestSessionIconsAndColumns(t *testing.T) {
-	defer func() { nerdFontEnabled = true }()
+	defer func() { glyphMode = glyphsUnicode }()
 	t.Setenv("JUMPMUX_PLAIN", "")
 	model := newDashboard("/repo")
 	model.tab, model.width, model.height = tabSessions, 100, 20
@@ -537,17 +537,18 @@ func TestSessionIconsAndColumns(t *testing.T) {
 		{title: "pinned", cwd: "/pinned", sessionSource: "config"},
 		{title: "repo", cwd: "/repo", sessionSource: "discovered"},
 	}
-	view := ansi.Strip(model.renderTable(100))
-	for _, want := range []string{"Session", "Path", "Win", "Last", " live", " pinned", " repo", "3"} {
+	view := ansi.Strip(strings.Join(model.renderList(100, 5), "\n"))
+	for _, want := range []string{"● live", "○ pinned", "· repo", "/live", "/pinned"} {
 		if !strings.Contains(view, want) {
-			t.Fatalf("sessions table missing %q:\n%s", want, view)
+			t.Fatalf("sessions list missing %q:\n%s", want, view)
 		}
 	}
-	if strings.Contains(view, "Source") || strings.Contains(view, "Att") {
-		t.Fatalf("sessions table retained removed columns:\n%s", view)
+	// The list has no column header row.
+	if strings.Contains(view, "Session") || strings.Contains(view, "Path") {
+		t.Fatalf("sessions list kept a header row:\n%s", view)
 	}
-	nerdFontEnabled = false
-	plain := ansi.Strip(model.renderTable(100))
+	glyphMode = glyphsASCII
+	plain := ansi.Strip(strings.Join(model.renderList(100, 5), "\n"))
 	for _, want := range []string{"L live", "C pinned", "R repo"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("plain sessions table missing %q:\n%s", want, plain)
@@ -615,10 +616,6 @@ func TestSessionCtrlNavigationAndNoNumberJump(t *testing.T) {
 	if model.query != "2" {
 		t.Fatalf("session number acted as jump: query=%q", model.query)
 	}
-	columns := model.columns(80, model.rows())
-	if header := ansi.Strip(model.tableHeader(80, columns)); strings.Contains(header, "#") {
-		t.Fatalf("session header retains number column: %q", header)
-	}
 }
 
 func TestSessionRemoveShortcutConfirms(t *testing.T) {
@@ -630,7 +627,7 @@ func TestSessionRemoveShortcutConfirms(t *testing.T) {
 	if model.action != actionRemoveSession || model.actionTarget.target != "dev" {
 		t.Fatalf("remove session mode = %#v target=%#v", model.action, model.actionTarget)
 	}
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "Remove session") || !strings.Contains(view, "Will kill tmux session dev.") || !strings.Contains(view, "Configured entry stays in config.toml.") || !strings.Contains(view, "Remove dev?") || !strings.Contains(view, "Enter Remove") || !strings.Contains(view, "Esc Cancel") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "── kill session") || !strings.Contains(view, "Will kill tmux session dev.") || !strings.Contains(view, "Configured entry stays in config.toml.") || !strings.Contains(view, "Kill dev?") || !strings.Contains(view, "↵ kill") || !strings.Contains(view, "esc cancel") {
 		t.Fatalf("remove confirmation missing:\n%s", view)
 	}
 }
@@ -768,8 +765,10 @@ func TestNarrowSessionPreviewScrollsPaneHistory(t *testing.T) {
 	for index := range 20 {
 		model.preview.lines = append(model.preview.lines, fmt.Sprintf("pane %d", index))
 	}
+	// Below 60 columns the preview shows only when pinned this run.
+	model.previewOverride[tabSessions] = 1
 	model.scrollFocusedPanel(100)
-	view := ansi.Strip(model.renderPreview(model.width))
+	view := ansi.Strip(model.View())
 	if model.previewOffset == 0 || !strings.Contains(view, "pane 19") {
 		t.Fatalf("narrow session preview did not scroll pane history: offset=%d\n%s", model.previewOffset, view)
 	}
@@ -871,8 +870,8 @@ func TestSessionsDashboardTab(t *testing.T) {
 	if rows := model.rows(); len(rows) != 1 || rows[0].title != "dev" {
 		t.Fatalf("fuzzy session filter = %#v", rows)
 	}
-	if label := ansi.Strip(model.tabLabels()[tabSessions]); label != "[Sessions 1/2 · All]" {
-		t.Fatalf("filtered Sessions label = %q", label)
+	if status := ansi.Strip(model.headerStatus()); status != "1 live · 2 local" {
+		t.Fatalf("Sessions header status = %q", status)
 	}
 	model.query = "missing"
 	if view := ansi.Strip(model.View()); !strings.Contains(view, "No sessions match “missing”") {
@@ -880,23 +879,26 @@ func TestSessionsDashboardTab(t *testing.T) {
 	}
 	model.query = ""
 	view := ansi.Strip(model.View())
-	for _, want := range []string{"Agents 0", "Worktrees 0", "[Sessions 1/2 · All]", "Session", "Path", "Win", "↵ Open"} {
+	for _, want := range []string{"jumpmux  Tree  Sessions  History", "1 live · 2 local", " build", " dev", "↵ open"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("sessions view missing %q:\n%s", want, view)
 		}
 	}
 	model.query = "dev"
 	footer := ansi.Strip(model.renderFooter(80))
-	for _, want := range []string{"^j/k/n/p Move", "↵ Open", "^f All", "? Help", "Esc Clear", "^c Quit"} {
+	for _, want := range []string{"/dev", "↵ open", "^f filter", "^r kill", "␣ actions", "^c quit"} {
 		if !strings.Contains(footer, want) {
 			t.Fatalf("sessions footer missing %q: %s", want, footer)
 		}
 	}
-	if strings.Contains(footer, "Diff") || strings.Contains(footer, "PR") || strings.Contains(footer, "Scope") || strings.Contains(footer, "Add") || strings.Contains(footer, "q Quit") {
+	if strings.Contains(footer, "diff") || strings.Contains(footer, "pull request") || strings.Contains(footer, "scope") || strings.Contains(footer, "add") || strings.Contains(footer, "q quit") {
 		t.Fatalf("sessions footer exposes unreachable or unrelated actions: %s", footer)
 	}
 	model.width, model.query, model.sessionFilter = 40, "", sessionFilterLive
-	if header := ansi.Strip(model.renderHeader(40)); !strings.Contains(strings.Split(header, "\n")[0], "Live") {
-		t.Fatalf("narrow Sessions header hides scope: %q", header)
+	if footer := ansi.Strip(model.renderFooter(40)); !strings.Contains(footer, " live ") {
+		t.Fatalf("narrow Sessions footer hides the filter: %q", footer)
+	}
+	if header := ansi.Strip(model.renderHeader(40)); !strings.Contains(header, "Sessions") || strings.Contains(header, "History") {
+		t.Fatalf("narrow header = %q", header)
 	}
 }

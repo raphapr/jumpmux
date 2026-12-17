@@ -16,25 +16,18 @@ import (
 type jumpmuxConfig struct {
 	theme            colorScheme
 	defaultScope     scopeMode
-	nerdFont         bool
+	glyphs           glyphSet
 	preview          [tabCount]bool
-	hasNerdFont      bool
 	agentCommand     []string
 	agentNameCommand []string
-	columns          [tabCount][]string
 	historyExclude   []*regexp.Regexp
-}
-
-// defaultColumns lists each table's columns in display order; Sessions has a fixed layout.
-var defaultColumns = [tabCount][]string{
-	tabAgents:    {"number", "project", "branch", "git", "pr", "where", "status", "title"},
-	tabWorktrees: {"number", "project", "worktree", "git", "pr", "mux", "age", "agent"},
 }
 
 type configFile struct {
 	Theme        *string        `toml:"theme"`
 	DefaultScope *string        `toml:"default_scope"`
 	NerdFont     *bool          `toml:"nerdfont"`
+	Glyphs       *string        `toml:"glyphs"`
 	Preview      *previewConfig `toml:"preview"`
 	Sessions     any            `toml:"sessions"`
 	Agent        *agentConfig   `toml:"agent"`
@@ -46,6 +39,7 @@ type historyConfig struct {
 	Exclude []string `toml:"exclude"`
 }
 
+// columnsConfig is still read so an older file loads; the Tree tab has fixed columns.
 type columnsConfig struct {
 	Agents    *[]string `toml:"agents"`
 	Worktrees *[]string `toml:"worktrees"`
@@ -56,19 +50,20 @@ type agentConfig struct {
 	NameCommand *[]string `toml:"name_command"`
 }
 
+// previewConfig still reads agents and worktrees, the keys of the removed tabs.
 type previewConfig struct {
 	Agents    *bool `toml:"agents"`
 	Worktrees *bool `toml:"worktrees"`
 	Sessions  *bool `toml:"sessions"`
 	History   *bool `toml:"history"`
+	Tree      *bool `toml:"tree"`
 }
 
 func loadConfig() (jumpmuxConfig, error) {
 	config := jumpmuxConfig{
-		preview:          [tabCount]bool{true, true, true, true},
+		preview:          [tabCount]bool{true, true, true},
 		agentCommand:     defaultAgentCommand,
 		agentNameCommand: defaultAgentNameCommand,
-		columns:          defaultColumns,
 	}
 	path, err := configPath()
 	if err != nil {
@@ -128,11 +123,19 @@ func loadConfig() (jumpmuxConfig, error) {
 		}
 		config.defaultScope = scopeModeFromLabel(*file.DefaultScope)
 	}
-	if file.NerdFont != nil {
-		config.nerdFont, config.hasNerdFont = *file.NerdFont, true
+	// glyphs wins; the older nerdfont key still picks Nerd icons or ASCII.
+	switch {
+	case file.Glyphs != nil:
+		if config.glyphs, err = glyphSetFromLabel(*file.Glyphs); err != nil {
+			return config, fmt.Errorf("%s: %w", path, err)
+		}
+	case file.NerdFont != nil && *file.NerdFont:
+		config.glyphs = glyphsNerd
+	case file.NerdFont != nil:
+		config.glyphs = glyphsASCII
 	}
 	if file.Preview != nil {
-		for tab, enabled := range []*bool{file.Preview.Agents, file.Preview.Worktrees, file.Preview.Sessions, file.Preview.History} {
+		for tab, enabled := range map[int]*bool{tabTree: file.Preview.Tree, tabSessions: file.Preview.Sessions, tabThreads: file.Preview.History} {
 			if enabled != nil {
 				config.preview[tab] = *enabled
 			}
@@ -145,33 +148,6 @@ func loadConfig() (jumpmuxConfig, error) {
 				return config, fmt.Errorf("%s: history.exclude has an invalid pattern %q: %w", path, pattern, err)
 			}
 			config.historyExclude = append(config.historyExclude, compiled)
-		}
-	}
-	if file.Columns != nil {
-		for _, setting := range []struct {
-			key   string
-			tab   int
-			names *[]string
-		}{{"agents", tabAgents, file.Columns.Agents}, {"worktrees", tabWorktrees, file.Columns.Worktrees}} {
-			if setting.names == nil {
-				continue
-			}
-			names := *setting.names
-			// The agent time is part of the status cell now. An older config that
-			// lists it keeps its place as status; parseColumns drops the repeat.
-			if setting.tab == tabAgents {
-				names = slices.Clone(names)
-				for index, name := range names {
-					if name == "time" {
-						names[index] = "status"
-					}
-				}
-			}
-			columns, err := parseColumns(names, defaultColumns[setting.tab])
-			if err != nil {
-				return config, fmt.Errorf("%s: columns.%s: %w", path, setting.key, err)
-			}
-			config.columns[setting.tab] = columns
 		}
 	}
 	if file.Agent != nil {
@@ -195,24 +171,6 @@ func loadConfig() (jumpmuxConfig, error) {
 	return config, nil
 }
 
-// parseColumns keeps the configured order, ignores repeats, and treats an empty
-// list as the defaults, so a table never renders without columns.
-func parseColumns(names, valid []string) ([]string, error) {
-	var columns []string
-	for _, name := range names {
-		if !slices.Contains(valid, name) {
-			return nil, fmt.Errorf("unknown column %q; use %s", name, strings.Join(valid, ", "))
-		}
-		if !slices.Contains(columns, name) {
-			columns = append(columns, name)
-		}
-	}
-	if len(columns) == 0 {
-		return valid, nil
-	}
-	return columns, nil
-}
-
 // configPath follows XDG on every OS, including macOS, where os.UserConfigDir
 // would pick ~/Library/Application Support.
 func configPath() (string, error) {
@@ -225,6 +183,87 @@ func configPath() (string, error) {
 		config = filepath.Join(home, ".config")
 	}
 	return filepath.Join(config, "jumpmux", "config.toml"), nil
+}
+
+// previewKeys names the [preview] key of each tab in the tab bar.
+var previewKeys = map[int]string{tabTree: "tree", tabSessions: "sessions", tabThreads: "history"}
+
+// savePreviewEnabled writes a tab's preview setting to the [preview] table,
+// which it adds when the file has none.
+func savePreviewEnabled(tab int, enabled bool) error {
+	key, ok := previewKeys[tab]
+	if !ok {
+		return nil
+	}
+	if _, err := loadConfig(); err != nil {
+		return err
+	}
+	path, err := configPath()
+	if err != nil {
+		return err
+	}
+	// Write through a symlink so a dotfiles-managed config stays linked.
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+	setting := fmt.Sprintf("%s = %t", key, enabled)
+	header, inTable, topLevel := -1, false, true
+	for index, line := range lines {
+		trimmed := strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
+		switch {
+		case strings.HasPrefix(trimmed, "["):
+			topLevel = false
+			table := strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")
+			if inTable = !strings.HasPrefix(trimmed, "[[") && tomlName(table) == "preview"; inTable {
+				header = index
+			}
+		case inTable:
+			if name, _, ok := strings.Cut(trimmed, "="); ok && tomlName(name) == key {
+				lines[index] = setting
+				return writeConfigLines(path, lines)
+			}
+		case topLevel && (strings.HasPrefix(trimmed, "preview.") || strings.HasPrefix(strings.ReplaceAll(trimmed, " ", ""), "preview=")):
+			// An inline table or dotted keys cannot take a line under a header.
+			return errors.New("cannot save the preview setting: write it as a [preview] table in config.toml")
+		}
+	}
+	if header >= 0 {
+		lines = slices.Insert(lines, header+1, setting)
+	} else {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "[preview]", setting)
+	}
+	return writeConfigLines(path, lines)
+}
+
+// tomlName is a bare TOML key or table name with its quotes and spaces removed.
+func tomlName(name string) string {
+	name = strings.TrimSpace(name)
+	if len(name) >= 2 && (name[0] == '"' || name[0] == '\'') && name[len(name)-1] == name[0] {
+		return name[1 : len(name)-1]
+	}
+	return name
+}
+
+// writeConfigLines replaces the config file only when the result still parses,
+// so a form the line editor misreads can never break the file.
+func writeConfigLines(path string, lines []string) error {
+	data := []byte(strings.Join(lines, "\n") + "\n")
+	var probe map[string]any
+	if err := toml.Unmarshal(data, &probe); err != nil {
+		return fmt.Errorf("cannot save to config.toml without breaking it, edit it by hand: %w", err)
+	}
+	return atomicWrite(path, data, 0o600)
 }
 
 func saveConfigValue(key, value string) error {
@@ -259,11 +298,11 @@ func saveConfigValue(key, value string) error {
 			continue
 		}
 		name, _, ok := strings.Cut(trimmed, "=")
-		if topLevel && ok && strings.TrimSpace(name) == key {
+		if topLevel && ok && tomlName(name) == key {
 			lines[index] = fmt.Sprintf("%s = %q", key, value)
-			return atomicWrite(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+			return writeConfigLines(path, lines)
 		}
 	}
 	lines = append(lines[:insertAt], append([]string{fmt.Sprintf("%s = %q", key, value)}, lines[insertAt:]...)...)
-	return atomicWrite(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	return writeConfigLines(path, lines)
 }

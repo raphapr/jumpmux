@@ -354,9 +354,9 @@ func TestCurrentWorktreeUsesDeepestActiveTmuxPath(t *testing.T) {
 }
 
 func TestAgentStatusDisplay(t *testing.T) {
-	previousNerd := nerdFontEnabled
-	defer func() { nerdFontEnabled = previousNerd }()
-	nerdFontEnabled = true
+	previous := glyphMode
+	defer func() { glyphMode = previous }()
+	glyphMode = glyphsNerd
 	t.Setenv("JUMPMUX_PLAIN", "")
 	started := time.Unix(0, 0)
 	working := item{status: "working", updated: started}
@@ -381,7 +381,7 @@ func TestAgentStatusDisplay(t *testing.T) {
 	if strings.Contains(statusText(item{status: "done"}, started), "unseen") || strings.Contains(statusText(item{status: "done", seen: true}, started), "seen") {
 		t.Fatal("status text includes an attention label")
 	}
-	nerdFontEnabled = false
+	glyphMode = glyphsASCII
 	if got := statusText(item{status: "done"}, started); got != "D U" {
 		t.Fatalf("plain unseen status = %q", got)
 	}

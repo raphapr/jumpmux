@@ -344,8 +344,8 @@ func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
 	if rows := model.rows(); len(rows) != 1 || rows[0].target != "api" {
 		t.Fatalf("rows without search = %#v", rows)
 	}
-	if labels := model.tabLabels(); !strings.Contains(labels[tabSessions], "0/1") {
-		t.Fatalf("sessions label = %q", labels[tabSessions])
+	if status := ansi.Strip(model.headerStatus()); status != "0 live · 1 local" {
+		t.Fatalf("sessions header = %q", status)
 	}
 	// A search lists them below local rows, even with a closer match.
 	model.query = "api-gateway"
@@ -370,7 +370,7 @@ func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
 	model.sessions = saved
 	model.query = "api"
 	rows = model.rows()
-	if line := ansi.Strip(model.tableRow(rows[1], 1, 100, model.columns(100, rows))); !strings.Contains(line, "loadsmart/api-gateway") || !strings.Contains(line, "remote, not cloned") {
+	if line := ansi.Strip(model.sessionRow(rows[1], 1, 100, sessionNameWidth(rows))); !strings.Contains(line, "loadsmart/api-gateway") || !strings.Contains(line, "remote, not cloned") {
 		t.Fatalf("remote row = %q", line)
 	}
 
@@ -407,7 +407,7 @@ func TestSessionsSearchOffersToCloneRemoteRows(t *testing.T) {
 	if footer := ansi.Strip(updated.(dashboardModel).renderFooter(100)); !strings.Contains(footer, "Cloning loadsmart/api-gateway… 1:23") {
 		t.Fatalf("elapsed footer = %q", footer)
 	}
-	if footer := ansi.Strip(cloning.renderFooter(30)); ansi.StringWidth(footer) != 30 || !strings.Contains(footer, "Esc Cancel") {
+	if footer := ansi.Strip(cloning.renderFooter(30)); ansi.StringWidth(footer) != 30 || !strings.Contains(footer, "esc cancel") {
 		t.Fatalf("narrow cloning footer = %q", footer)
 	}
 
@@ -476,7 +476,7 @@ func TestRemoteStatusShowsOnlyWhileSearching(t *testing.T) {
 	model.filter, model.query = true, "zzz"
 	model.filterInputs[tabSessions].SetValue("zzz")
 	view := ansi.Strip(model.View())
-	if !strings.Contains(view, "search: zzz") || !strings.Contains(view, "GitHub repositories unavailable: Read the gh account: gh auth login required") || !strings.Contains(view, "repos unavailable") {
+	if !strings.Contains(view, " search  zzz") || !strings.Contains(view, "GitHub repositories unavailable: Read the gh account: gh auth login required") || !strings.Contains(view, "repos unavailable") {
 		t.Fatalf("search with a gh failure:\n%s", view)
 	}
 	for _, line := range strings.Split(view, "\n") {
@@ -500,15 +500,15 @@ func TestRemoteStatusShowsOnlyWhileSearching(t *testing.T) {
 
 	// Enter's label follows the selected row.
 	model.query, model.filter = "", false
-	if footer := ansi.Strip(model.renderFooter(140)); !strings.Contains(footer, "↵ Open") {
+	if footer := ansi.Strip(model.renderFooter(140)); !strings.Contains(footer, "↵ open") {
 		t.Fatalf("local footer = %q", footer)
 	}
 	model.query = "web"
 	model.index = slices.IndexFunc(model.rows(), func(row item) bool { return row.sessionSource == "remote" })
-	if footer := ansi.Strip(model.renderFooter(140)); !strings.Contains(footer, "↵ Clone") || strings.Contains(footer, "↵ Open") {
+	if footer := ansi.Strip(model.renderFooter(140)); !strings.Contains(footer, "↵ clone") || strings.Contains(footer, "↵ open") {
 		t.Fatalf("remote footer = %q", footer)
 	}
-	if entries := model.actionMenuEntries(); entries[0].label != "Clone" {
+	if entries := model.actionMenuEntries(); entries[0].label != "clone" {
 		t.Fatalf("action menu = %#v", entries)
 	}
 }
@@ -519,12 +519,12 @@ func TestAgentPreviewTitleMatchesTheRow(t *testing.T) {
 	inRepo := item{kind: "session", target: "%1", cwd: "/src/labs__worktrees/feat-x", title: "fix it"}
 	inHome := item{kind: "session", target: "%2", cwd: "/home/tester", title: "notes"}
 	model.agentGit[inRepo.cwd] = item{gitLoaded: true, branch: "feat/x"}
-	for agent, want := range map[*item]string{&inRepo: "labs · feat/x", &inHome: "~"} {
-		if got := model.previewLabel(*agent, "Preview: feat-x"); got != want {
-			t.Errorf("previewLabel(%s) = %q, want %q", agent.cwd, got, want)
+	for agent, want := range map[*item]string{&inRepo: "labs › feat/x", &inHome: "~ › tester"} {
+		if got := model.previewTitle(*agent); got != want {
+			t.Errorf("previewTitle(%s) = %q, want %q", agent.cwd, got, want)
 		}
 	}
-	if got := model.previewLabel(item{kind: "worktree", cwd: "/repo"}, "Preview: repo"); got != "Preview: repo" {
+	if got := model.previewTitle(item{kind: "worktree", cwd: "/repo", branch: "main"}); got != "repo › main" {
 		t.Fatalf("worktree label = %q", got)
 	}
 }

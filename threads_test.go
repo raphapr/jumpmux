@@ -247,18 +247,19 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 	model.threadProject = false
 
 	// Other tabs show the count under the current filter, whatever they search for.
-	model.tab, model.query = tabAgents, "zzz"
-	if labels := model.tabLabels(); labels[tabThreads] != "History 4" {
-		t.Fatalf("unselected label = %q", labels[tabThreads])
+	model.tab, model.query = tabTree, "zzz"
+	if rows := model.threadRows(); len(rows) != 4 {
+		t.Fatalf("History count from another tab = %d", len(rows))
 	}
-	model.threadsLoaded = false
-	if labels := model.tabLabels(); labels[tabThreads] != "History" {
-		t.Fatalf("label before loading = %q", labels[tabThreads])
-	}
-	model.tab, model.query, model.threadsLoaded = tabThreads, "", true
+	model.tab, model.query = tabThreads, ""
 
+	fork := "⑂"
+	if activeGlyphs() == glyphsASCII {
+		fork = "F"
+	}
+	ask, _ := agentGlyph(item{status: "question"}, model.now)
 	view := ansi.Strip(model.View())
-	for _, want := range []string{"[History 4 · All]", "State Title", "Updated", "fork  queue timeout fix", "ask   unrelated work", "-     (no prompt yet)", "~", "↵ Resume", "^o Fork", "^f All", "^a All projects"} {
+	for _, want := range []string{"4 sessions", fork + " queue timeout fix", ask + " unrelated work", "(no prompt yet)", "~", "↵ resume", "^o fork", "^f filter", "^a all projects"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("threads view missing %q:\n%s", want, view)
 		}
@@ -272,28 +273,36 @@ func TestThreadsTabSearchFiltersAndScope(t *testing.T) {
 		}
 	}
 	model.width = 110
-	// Each row starts with the short session ID, and the ID can be searched.
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "  ID       State Title") || !strings.Contains(view, "b2       fork  queue timeout fix") {
-		t.Fatalf("ID column:\n%s", view)
+	// Each row shows the short session ID, and the ID can be searched.
+	rowOf := func(title string) string {
+		for _, line := range strings.Split(ansi.Strip(model.View()), "\n") {
+			if strings.Contains(line, title) {
+				return line
+			}
+		}
+		return ""
+	}
+	if row := rowOf("queue timeout fix"); !strings.Contains(row, " b2 ") {
+		t.Fatalf("ID column: %q", row)
 	}
 	model.query = "b2"
 	if got := titles(); got != "b2" {
 		t.Fatalf("ID search = %q", got)
 	}
 	model.query, model.width = "", 64
-	if view := ansi.Strip(model.View()); strings.Contains(view, " ID ") {
-		t.Fatalf("narrow view kept the ID column:\n%s", view)
+	if row := rowOf("queue timeout fix"); row == "" || strings.Contains(row, " b2 ") {
+		t.Fatalf("narrow view kept the ID column: %q", row)
 	}
 	model.width = 110
-	// Among closed sessions the State column and the default filter are not shown.
+	// The header counts the sessions the filter shows, and the pill names the filter.
 	model.threadFilter = threadFilterClosed
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "[History 3]") || strings.Contains(view, "State") || !strings.Contains(view, "  ID       Title") || strings.Contains(view, "Msgs") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "3 sessions") || !strings.Contains(view, " closed ") || strings.Contains(view, "unrelated work") {
 		t.Fatalf("closed view:\n%s", view)
 	}
 	// A long search keeps its text when the terminal is narrow.
 	model.width, model.filter, model.query = 60, true, "queue timeout fix"
 	model.filterInputs[tabThreads].SetValue(model.query)
-	if footer := ansi.Strip(model.renderFooter(60)); !strings.Contains(footer, "search: queue timeout fix") {
+	if footer := ansi.Strip(model.renderFooter(60)); !strings.Contains(footer, " search  queue timeout fix") {
 		t.Fatalf("narrow search footer = %q", footer)
 	}
 	model.width, model.filter, model.query, model.threadFilter = 110, false, "", threadFilterAll

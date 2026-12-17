@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -373,7 +374,11 @@ func needsAttention(agent item) bool {
 // nextAttentionAgent picks the agent to visit next from a list in attention
 // order. It skips the focused pane and continues after it, so repeated calls
 // walk every waiting agent instead of returning to an unanswered question.
-func nextAttentionAgent(agents []item) (item, bool) {
+func nextAttentionAgent(agents []item) (item, bool) { return attentionAgent(agents, 1) }
+
+// attentionAgent walks the waiting agents forward with step 1 and backward
+// with step -1, starting from the focused pane.
+func attentionAgent(agents []item, step int) (item, bool) {
 	var waiting []item
 	current := -1
 	for _, agent := range agents {
@@ -388,7 +393,45 @@ func nextAttentionAgent(agents []item) (item, bool) {
 	if len(waiting) == 0 || (current >= 0 && len(waiting) == 1) {
 		return item{}, false
 	}
-	return waiting[(current+1)%len(waiting)], true
+	if current < 0 && step < 0 {
+		return waiting[len(waiting)-1], true
+	}
+	return waiting[(current+step+len(waiting))%len(waiting)], true
+}
+
+// agentCounts is how many agents ask a question, finished unseen, and work.
+func agentCounts(agents []item) (question, unseen, working int) {
+	for _, agent := range agents {
+		switch attentionRank(agent) {
+		case 0:
+			question++
+		case 1:
+			unseen++
+		case 2:
+			working++
+		}
+	}
+	return
+}
+
+// agentCountsText is the summary jumpmux status prints, as in "◆1 ●1 ◐2", or
+// "?1 *1 W2" in ASCII. A zero count is left out.
+func agentCountsText(agents []item) string {
+	question, unseen, working := agentCounts(agents)
+	var parts []string
+	for _, part := range []struct {
+		mark  string
+		count int
+	}{{dashboardIcon(questionIcon, "?"), question}, {dashboardIcon(unseenAgentIcon, "*"), unseen}, {dashboardIcon(workingIcon, "W"), working}} {
+		// Nerd icons draw wider than their cell, so they get a space.
+		if activeGlyphs() == glyphsNerd {
+			part.mark += " "
+		}
+		if part.count > 0 {
+			parts = append(parts, part.mark+strconv.Itoa(part.count))
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func cachedTmuxPanes() ([]tmuxPane, error) {

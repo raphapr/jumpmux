@@ -14,10 +14,15 @@ jumpmux is a Go 1.24 Bubble Tea dashboard for Git worktrees, live Pi agents, tmu
 - `main.go`: entry point, shared item data, Git discovery, and process helpers.
 - `cli.go`: resource command parsing, output, and confirmed CLI actions.
 - `dashboard.go`: Bubble Tea state, updates, actions, preview loading, and navigation.
-- `dashboard_view.go`: dashboard layout and rendering.
+- `dashboard_view.go`: dashboard layout and rendering: header band, status bar, preview, which-key and palette cards.
 - `dashboard_format.go`: cells, status formatting, ANSI handling, and icons.
-- `config.go`, `scope.go`, `theme.go`, `preview_size.go`: persisted user settings.
+- `config.go`, `scope.go`, `theme.go`: persisted user settings.
+- `preview_size.go`: view state kept between runs: preview size, board, density, filter, folds.
+- `glyphs.go`: Unicode, Nerd, and ASCII glyph sets and the state marks.
+- `keys.go`: the key map: row actions, the Space and v cards, and the command palette.
 - `tmux_sessions.go`: session configuration, discovery, activation, rename, and removal.
+- `tree.go`: the Tree tab: rows grouped by project, folds, the board, and the ledger rows.
+- `agent_actions.go`: messages to an agent, the copy menu, and diff review comments.
 - `threads.go`: index of Pi session files, the History tab data, and resume or fork.
 - `clone.go`: GitHub repository names, clone paths, and cloning into the ghq layout.
 - `live_agents.go`: Pi lifecycle state and tmux status integration.
@@ -31,7 +36,7 @@ jumpmux is a Go 1.24 Bubble Tea dashboard for Git worktrees, live Pi agents, tmu
 - Make the smallest focused change. Do not add speculative package structure.
 - Preserve current selection and reject stale asynchronous responses.
 - Revalidate tmux sessions and worktrees immediately before destructive actions.
-- Keep Sessions search-first behavior and its plain-text icon fallbacks.
+- Keep Sessions search-first behavior and the ASCII glyph set.
 - Do not communicate state through color or Nerd Font glyphs alone.
 - Add focused regression coverage for non-trivial branches, parsers, and actions.
 - If `extension/jumpmux-status.ts` changes, run `go install .` and `jumpmux setup`; active Pi sessions need `/reload`.

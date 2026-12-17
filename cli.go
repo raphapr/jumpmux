@@ -42,6 +42,8 @@ func contextCommand(args []string) (bool, error) {
 		return true, runAgentCommand(args[1:])
 	case "session":
 		return true, runSessionCommand(args[1:])
+	case "status":
+		return true, runStatusCommand(args[1:], os.Stdout)
 	case "history":
 		return true, runThreadCommand(args[1:])
 	case "worktree":
@@ -147,7 +149,7 @@ func listContext(kind, cwd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	nerdFontEnabled = !config.hasNerdFont || config.nerdFont
+	glyphMode = config.glyphs
 	if len(args) == 1 && kind == "worktrees" {
 		items = worktreePRDetails(cwd, items)
 	}
@@ -216,9 +218,33 @@ func requiredWorktree(cwd, id string) (item, error) {
 
 func runAgentCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: jumpmux agent <list|open|new>")
+		return errors.New("usage: jumpmux agent <list|open|new|next|prev>")
 	}
 	switch args[0] {
+	case "next", "prev":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: jumpmux agent %s", args[0])
+		}
+		agents, err := listLiveAgents()
+		if err != nil {
+			return err
+		}
+		step := 1
+		if args[0] == "prev" {
+			step = -1
+		}
+		agent, waiting := attentionAgent(agents, step)
+		if !waiting {
+			// A tmux key binding has no terminal; the status line is where it can say so.
+			const message = "No agent waits for you"
+			if os.Getenv("TMUX") != "" {
+				_, err := tmuxOutput("display-message", message)
+				return err
+			}
+			fmt.Println(message)
+			return nil
+		}
+		return jump(agent)
 	case "list":
 		return listContext("agents", "", args[1:])
 	case "new":
@@ -239,6 +265,22 @@ func runAgentCommand(args []string) error {
 	default:
 		return fmt.Errorf("unknown agent command %q", args[0])
 	}
+}
+
+// runStatusCommand prints the agent counts for the tmux status line, or an empty line when there are none.
+func runStatusCommand(args []string, output io.Writer) error {
+	if len(args) != 0 {
+		return errors.New("usage: jumpmux status")
+	}
+	agents, err := listLiveAgents()
+	if err != nil {
+		return err
+	}
+	if config, err := loadConfig(); err == nil {
+		glyphMode = config.glyphs
+	}
+	_, err = fmt.Fprintln(output, agentCountsText(agents))
+	return err
 }
 
 type agentNewOptions struct {

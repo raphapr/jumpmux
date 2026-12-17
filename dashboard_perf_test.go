@@ -85,7 +85,7 @@ func TestStatusUntrackedReplacesLsFiles(t *testing.T) {
 
 func TestWorktreePreviewSkipsGitForPRAndListStages(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 120, 30, tabWorktrees
+	model.width, model.height, model.tab = 120, 30, tabTree
 	worktrees := []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
 	updated, _ := model.Update(worktreeDataMsg{stage: worktreeListStage, generation: model.worktreeGeneration, worktrees: worktrees})
 	model = updated.(dashboardModel)
@@ -136,16 +136,50 @@ func TestLoggedOutGhRunsOnceAndBacksOff(t *testing.T) {
 func TestClockSlowsDownWithoutSpinner(t *testing.T) {
 	t.Setenv("JUMPMUX_REDUCED_MOTION", "")
 	spinnerDrawn.Store(false)
-	if got := clockDelay(true); got != time.Second {
+	if got := clockDelay(true, clockInterval); got != time.Second {
 		t.Fatalf("idle clock = %s", got)
 	}
 	spinnerFrame(time.Now())
-	if got := clockDelay(true); got != clockInterval {
+	if got := clockDelay(true, treeClockInterval); got != treeClockInterval {
 		t.Fatalf("animating clock = %s", got)
 	}
 	spinnerFrame(time.Now())
-	if got := clockDelay(false); got != time.Second {
+	if got := clockDelay(false, clockInterval); got != time.Second {
 		t.Fatalf("unfocused clock = %s", got)
+	}
+}
+
+// Each redraw tick, one frame apart on wall-clock multiples, shows the next
+// frame: no frame repeats or is skipped, in either view's frame rate.
+func TestEveryTickShowsTheNextFrame(t *testing.T) {
+	t.Setenv("JUMPMUX_REDUCED_MOTION", "")
+	t.Cleanup(func() { frameStep.Store(int64(clockInterval)) })
+	working := item{kind: "session", status: "working", updated: time.Now()}
+	marks := workingMarks[:]
+	if activeGlyphs() == glyphsASCII {
+		marks = asciiWorkingMarks[:]
+	}
+	for _, tab := range []int{tabTree, tabSessions} {
+		model := newDashboard("/repo")
+		model.tab = tab
+		step := model.frameInterval()
+		_ = model.View()
+		start := time.Now().Truncate(step)
+		var seen []string
+		for tick := range 2 * len(marks) {
+			// A tick lands a little after its boundary, as timers do.
+			mark, _ := agentGlyph(working, start.Add(time.Duration(tick)*step+3*time.Millisecond))
+			seen = append(seen, mark)
+		}
+		for index, mark := range seen {
+			next := (slices.Index(marks, seen[0]) + index) % len(marks)
+			if mark != marks[next] {
+				t.Fatalf("tab %d at %s: frames %v skip or repeat", tab, step, seen)
+			}
+		}
+	}
+	if treeStep, otherStep := (dashboardModel{tab: tabTree}).frameInterval(), (dashboardModel{tab: tabThreads}).frameInterval(); treeStep >= otherStep {
+		t.Fatalf("Tree frame %s is not faster than History's %s", treeStep, otherStep)
 	}
 }
 
@@ -176,7 +210,7 @@ func TestGitRefreshCoversOnlyVisibleWorktrees(t *testing.T) {
 	model := newDashboard("/repo")
 	model.worktrees = slices.Clone(worktrees)
 	model.worktrees[1].agents = []item{{kind: "session", pane: "%1"}}
-	for tab, want := range map[int][]string{tabWorktrees: {"/a", "/b"}, tabAgents: {"/b"}, tabSessions: nil} {
+	for tab, want := range map[int][]string{tabTree: {"/a", "/b"}, tabSessions: nil, tabThreads: nil} {
 		model.tab = tab
 		var got []string
 		for _, worktree := range model.worktreesNeedingDetails(worktrees) {
@@ -187,10 +221,10 @@ func TestGitRefreshCoversOnlyVisibleWorktrees(t *testing.T) {
 		}
 	}
 	// Switching tabs refreshes at once, even right after a narrower refresh.
-	model.tab, model.worktreesInFlight, model.worktreeGitRefreshed = tabAgents, false, time.Now()
-	updated, command := model.switchTab(tabWorktrees)
+	model.tab, model.worktreesInFlight, model.worktreeGitRefreshed = tabSessions, false, time.Now()
+	updated, command := model.switchTab(tabTree)
 	if model = updated.(dashboardModel); command == nil || !model.worktreesInFlight || !model.worktreeGitRefreshed.IsZero() {
-		t.Fatal("switching to Worktrees did not refresh")
+		t.Fatal("switching to Tree did not refresh")
 	}
 }
 
@@ -237,7 +271,7 @@ func TestGitDetailsTrackNewCommitsAndCleanTrees(t *testing.T) {
 func TestWorktreeGitRefreshTiers(t *testing.T) {
 	worktrees := []item{{kind: "worktree", target: "/a", cwd: "/a"}, {kind: "worktree", target: "/b", cwd: "/b"}, {kind: "worktree", target: "/c", cwd: "/c"}}
 	model := newDashboard("/repo")
-	model.tab = tabWorktrees
+	model.tab = tabTree
 	model.gitCache = map[string]item{"/a": {}, "/b": {}, "/c": {}}
 	refreshed := func() int {
 		model.worktreeGeneration++

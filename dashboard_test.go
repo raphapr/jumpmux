@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -17,15 +16,31 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func TestWorktreeTabExplainsNonRepository(t *testing.T) {
+func TestTreeShowsWorktreeListError(t *testing.T) {
+	cwd := t.TempDir()
+	_, err := listWorktreeItems(cwd)
+	if err == nil {
+		t.Fatal("listing worktrees outside a repository succeeded")
+	}
+	model := newDashboard(cwd)
+	model.width, model.height, model.tab = 100, 20, tabTree
+	model.agentsLoaded, model.worktreesLoaded, model.worktreeErr = true, true, err
+	view := ansi.Strip(model.View())
+	want := ansi.Truncate(dashboardErrorText(err), 40, "")
+	if !strings.Contains(view, " error ") || !strings.Contains(view, want) || model.refreshState() != "stale" {
+		t.Fatalf("worktree error state:\n%s", view)
+	}
+}
+
+// Outside a repository the empty Tree should not suggest adding a worktree.
+func TestTreeEmptyStateAfterWorktreeErrorOffersNoWorktree(t *testing.T) {
 	cwd := t.TempDir()
 	_, err := listWorktreeItems(cwd)
 	model := newDashboard(cwd)
-	model.width, model.height, model.tab = 100, 20, tabWorktrees
-	model.worktreesLoaded, model.worktreeErr = true, err
-	view := ansi.Strip(model.renderTable(model.width))
-	if !strings.Contains(view, "Not a Git repo. Run jumpmux in one.") || strings.Contains(view, "Press a to add one") {
-		t.Fatalf("worktree empty state = %q", view)
+	model.width, model.height, model.tab = 100, 20, tabTree
+	model.agentsLoaded, model.worktreesLoaded, model.worktreeErr = true, true, err
+	if view := ansi.Strip(model.View()); strings.Contains(view, "a to add a worktree") {
+		t.Fatalf("empty state offers a worktree outside a repository:\n%s", view)
 	}
 }
 
@@ -148,7 +163,7 @@ func TestWorktreeAgentRefreshPreservesErrorsAndClearsSuccessfulEmptyResults(t *t
 		pane: "%2", muxSessionID: "$2", muxSessionName: "dev", muxWindowID: "@2", muxWindowName: "code",
 	}
 	model := newDashboard("/repo")
-	model.tab, model.width, model.height = tabWorktrees, 100, 20
+	model.tab, model.width, model.height = tabTree, 100, 20
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
 	updated, _ := model.Update(dashboardDataMsg(dashboardData{agents: []item{
 		{kind: "session", cwd: "/repo", title: "newer done", status: "done", updated: now.Add(time.Minute), pane: "%1"},
@@ -165,9 +180,9 @@ func TestWorktreeAgentRefreshPreservesErrorsAndClearsSuccessfulEmptyResults(t *t
 	if got := model.worktrees[0]; got.sessionTitle != winner.title || got.pane != winner.pane {
 		t.Fatalf("transient agent error cleared representative: %#v", got)
 	}
-	row := model.tableRow(model.worktrees[0], 1, model.width, model.columns(model.width, model.rows()))
-	if !strings.Contains(ansi.Strip(row), dashboardIcon("󰅙", "!")) {
-		t.Fatalf("agent error marker missing from Worktrees row: %q", row)
+	// The error shows in the status bar, and the agents count as stale.
+	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "Agents unavailable") || model.refreshState() != "stale" {
+		t.Fatalf("agent error footer = %q, state %q", footer, model.refreshState())
 	}
 
 	updated, _ = model.Update(dashboardDataMsg(dashboardData{}))
@@ -192,7 +207,7 @@ func TestWorktreeGitRefreshStreamsRows(t *testing.T) {
 
 func TestWorktreeGitRefreshIsThrottled(t *testing.T) {
 	model := newDashboard("/repo")
-	model.tab = tabWorktrees
+	model.tab = tabTree
 	worktrees := []item{{kind: "worktree", target: "/repo", cwd: "/repo"}}
 	updated, command := model.Update(worktreeDataMsg{stage: worktreeListStage, generation: model.worktreeGeneration, worktrees: worktrees})
 	model = updated.(dashboardModel)
@@ -209,7 +224,7 @@ func TestWorktreeGitRefreshIsThrottled(t *testing.T) {
 
 func TestWorktreePreviewRendersMetadataBeforeGitCommands(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 100, 30, 1
+	model.width, model.height, model.tab = 100, 30, tabTree
 	updated, command := model.Update(worktreeDataMsg{
 		stage:      worktreeListStage,
 		generation: model.worktreeGeneration,
@@ -249,22 +264,25 @@ func TestDashboardLayout(t *testing.T) {
 		{kind: "session", target: "selected", cwd: "/other", title: "Selected agent", updated: time.Now()},
 	}
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", dirty: true, gitLoaded: true, added: 12, removed: 3, untracked: 2, prNumber: 42, prState: "OPEN", prCheck: checkFailure}}
-	model.index = 1
+	// Rows: the worktree and the current agent (project repo, the launch
+	// project), then the selected agent (project other).
+	model.index = 2
 	model.preview = previewData{target: "selected", title: "Preview: repo", lines: []string{"Recent session output"}}
 
 	view := model.View()
 	plain := ansi.Strip(view)
-	for _, expected := range []string{"[Agents 2] │ Worktrees 1", "# Project", "Status", "Title", "Branch", "Where", "Git", dashboardIcon(gitDiffIcon, "*"), "+12", "-3", "PR", "#42 " + dashboardIcon(checkFailureIcon, "x"), dashboardIcon(unseenAgentIcon, "U") + " 0s", "┌─ ▶ other ", "↵ Open", "? Help"} {
+	for _, expected := range []string{" jumpmux  Tree  Sessions  History", "Current project", "Selected agent", "no agent", "#42", "── other › other ", "Recent session output", "↵ jump", "i reply", "␣ actions", "? keys"} {
 		if !strings.Contains(plain, expected) {
 			t.Fatalf("dashboard missing %q:\n%s", expected, plain)
 		}
 	}
-	if strings.Contains(plain, "working") || strings.Contains(plain, "done") {
-		t.Fatalf("dashboard status includes redundant text:\n%s", plain)
+	// No column header rows.
+	if strings.Contains(plain, "# Project") || strings.Contains(plain, "Branch") {
+		t.Fatalf("dashboard kept a column header:\n%s", plain)
 	}
 	lines := strings.Split(view, "\n")
 	for _, line := range lines {
-		if strings.Contains(ansi.Strip(line), "Current project") && !strings.Contains(ansi.Strip(line), "▌") {
+		if strings.Contains(ansi.Strip(line), "Current project") && !strings.HasPrefix(ansi.Strip(line), hereGlyph()) {
 			t.Fatalf("current project row is missing its marker: %q", line)
 		}
 	}
@@ -278,48 +296,53 @@ func TestDashboardLayout(t *testing.T) {
 	}
 }
 
+// treeLine draws one Tree row as the list does.
+func treeLine(model dashboardModel, row item, index, width int) string {
+	rows := model.rows()
+	// Rows take their project from the list.
+	if at := slices.IndexFunc(rows, func(listed item) bool { return listed.target == row.target }); at >= 0 {
+		row.group = rows[at].group
+	}
+	return model.ledgerRow(row, index, true, true, width, model.ledgerLayout(width, rows))[0]
+}
+
 func TestCurrentRowsUseMarkerUnlessSelected(t *testing.T) {
-	for _, tab := range []int{tabAgents, tabWorktrees, tabSessions} {
-		model := newDashboard("/repo")
-		model.tab, model.width, model.height, model.index = tab, 100, 20, 1
-		base := item{cwd: "/repo", title: "row", branch: "main", gitLoaded: true}
-		switch tab {
-		case tabAgents:
-			base.kind, base.target = "session", "%1"
-			model.agents = []item{base}
-		case tabWorktrees:
-			base.kind, base.target = "worktree", "/repo"
-			model.worktrees = []item{base}
-		case tabSessions:
-			base.kind, base.target, base.muxSessionID = "tmux-session", "dev", "$1"
-			model.sessions = []item{base}
-		}
-		columns := model.columns(model.width, model.rows())
-		ordinary := model.tableRow(base, 0, model.width, columns)
-		base.current = true
-		current := model.tableRow(base, 0, model.width, columns)
-		if !strings.Contains(ansi.Strip(current), "▌") || ansi.Strip(current)[len("▌ "):] != ansi.Strip(ordinary)[len("  "):] {
-			t.Fatalf("tab %d current row changed beyond its marker: ordinary=%q current=%q", tab, ordinary, current)
-		}
-		model.index = 0
-		selected := model.tableRow(base, 0, model.width, columns)
-		if !strings.HasPrefix(ansi.Strip(selected), "> ") {
-			t.Fatalf("tab %d selected current row lost its selection marker: %q", tab, selected)
-		}
-		base.current = false
-		if selected := ansi.Strip(model.tableRow(base, 0, model.width, columns)); !strings.HasPrefix(selected, "> ") {
-			t.Fatalf("tab %d selected row lacks an ASCII marker: %q", tab, selected)
-		}
+	model := newDashboard("/repo")
+	model.tab, model.width, model.height, model.index = tabTree, 100, 20, 1
+	base := item{kind: "session", target: "%1", cwd: "/repo", title: "row", status: "done", seen: true}
+	model.agents = []item{base}
+	model.agentGit[base.cwd] = item{gitLoaded: true, branch: "main"}
+	ordinary := []rune(ansi.Strip(treeLine(model, base, 0, model.width)))
+	base.current = true
+	current := []rune(ansi.Strip(treeLine(model, base, 0, model.width)))
+	// Only the gutter's first cell changes.
+	if string(current[0]) != hereGlyph() || string(current[1:]) != string(ordinary[1:]) || ordinary[0] != ' ' {
+		t.Fatalf("current row changed beyond its marker: ordinary=%q current=%q", string(ordinary), string(current))
+	}
+	model.index = 0
+	selected := []rune(ansi.Strip(treeLine(model, base, 0, model.width)))
+	if string(selected[0]) != hereGlyph() || string(selected[1]) != cursorGlyph() {
+		t.Fatalf("selected current row lost a marker: %q", string(selected))
+	}
+	base.current = false
+	if selected := []rune(ansi.Strip(treeLine(model, base, 0, model.width))); selected[0] != ' ' || string(selected[1]) != cursorGlyph() {
+		t.Fatalf("selected row lacks its cursor: %q", string(selected))
+	}
+	// Sessions rows share the cursor column.
+	model.tab = tabSessions
+	model.sessions = []item{{kind: "tmux-session", target: "dev", title: "dev", muxSessionID: "$1"}}
+	if row := []rune(ansi.Strip(model.sessionRow(model.sessions[0], 0, model.width, sessionNameWidth(model.sessions)))); string(row[1]) != cursorGlyph() {
+		t.Fatalf("selected session row lacks its cursor: %q", string(row))
 	}
 }
 
-func TestAgentsAndWorktreesRenderCompactAndRichGitPR(t *testing.T) {
-	previousNerd, previousProfile := nerdFontEnabled, lipgloss.ColorProfile()
+func TestTreeRowsRenderCompactGitPR(t *testing.T) {
+	previousGlyphs, previousProfile := glyphMode, lipgloss.ColorProfile()
 	defer func() {
-		nerdFontEnabled = previousNerd
+		glyphMode = previousGlyphs
 		lipgloss.SetColorProfile(previousProfile)
 	}()
-	nerdFontEnabled = false
+	glyphMode = glyphsASCII
 	t.Setenv("JUMPMUX_PLAIN", "1")
 	lipgloss.SetColorProfile(0)
 
@@ -341,34 +364,34 @@ func TestAgentsAndWorktreesRenderCompactAndRichGitPR(t *testing.T) {
 		}
 	}
 
+	// Agent and worktree rows share the compact Git and PR cells.
 	agentModel := newDashboard("/repo")
 	agentModel.width, agentModel.height = 140, 20
 	agent := item{kind: "session", target: "%1", cwd: "/repo", title: "agent"}
 	agentModel.agents = []item{agent}
 	agentModel.agentGit[agent.cwd] = git
-	agentRow := agentModel.tableRow(agent, 1, agentModel.width, agentModel.columns(agentModel.width, agentModel.rows()))
+	agentPlain := ansi.Strip(treeLine(agentModel, agent, 1, agentModel.width))
 
 	worktreeModel := newDashboard("/repo")
-	worktreeModel.width, worktreeModel.height, worktreeModel.tab = 140, 20, tabWorktrees
+	worktreeModel.width, worktreeModel.height = 140, 20
 	worktree := git
 	worktree.kind, worktree.target, worktree.cwd, worktree.branch = "worktree", "/repo", "/repo", "feature"
 	worktreeModel.worktrees = []item{worktree}
-	worktreeRow := worktreeModel.tableRow(worktree, 1, worktreeModel.width, worktreeModel.columns(worktreeModel.width, worktreeModel.rows()))
+	worktreePlain := ansi.Strip(treeLine(worktreeModel, worktree, 1, worktreeModel.width))
 
-	agentPlain, worktreePlain := ansi.Strip(agentRow), ansi.Strip(worktreeRow)
-	for _, unexpected := range []string{"→release", "+5", "-2", "#42 O"} {
-		if strings.Contains(agentPlain, unexpected) {
-			t.Errorf("Agents row retained rich detail %q: %q", unexpected, agentPlain)
+	for name, row := range map[string]string{"agent": agentPlain, "worktree": worktreePlain} {
+		for _, expected := range []string{"R", "*", "+3", "-1", "#42 x"} {
+			if !strings.Contains(row, expected) {
+				t.Errorf("%s row missing compact detail %q: %q", name, expected, row)
+			}
 		}
-	}
-	for _, expected := range []string{"R", "*", "+3", "-1", "!", "↑2", "↓1", "#42 x"} {
-		if !strings.Contains(agentPlain, expected) {
-			t.Errorf("Agents row missing compact detail %q: %q", expected, agentPlain)
+		for _, unexpected := range []string{"→release", "#42 O"} {
+			if strings.Contains(row, unexpected) {
+				t.Errorf("%s row kept rich detail %q: %q", name, unexpected, row)
+			}
 		}
-	}
-	for _, expected := range []string{"→release", "+5", "-2", "#42 O x"} {
-		if !strings.Contains(worktreePlain, expected) {
-			t.Errorf("Worktrees row lost rich detail %q: %q", expected, worktreePlain)
+		if ansi.StringWidth(row) != 140 {
+			t.Errorf("%s row width = %d", name, ansi.StringWidth(row))
 		}
 	}
 
@@ -376,7 +399,7 @@ func TestAgentsAndWorktreesRenderCompactAndRichGitPR(t *testing.T) {
 	failureModel.width, failureModel.height = 140, 20
 	failureModel.agents = []item{agent}
 	failureModel.agentGit[agent.cwd] = item{gitLoaded: true, prNumber: 42, prState: "OPEN", prCheck: checkFailure}
-	failureRow := failureModel.tableRow(agent, 1, failureModel.width, failureModel.columns(failureModel.width, failureModel.rows()))
+	failureRow := treeLine(failureModel, agent, 1, failureModel.width)
 	failureToken := dangerStyle.Render(dashboardIcon(checkFailureIcon, "x"))
 	if strings.Count(failureRow, failureToken) != 1 || strings.Contains(failureRow, dangerStyle.Render("#42")) {
 		t.Fatalf("failed CI danger styling was not confined to its PR token: %q", failureRow)
@@ -384,9 +407,9 @@ func TestAgentsAndWorktreesRenderCompactAndRichGitPR(t *testing.T) {
 }
 
 func TestWorktreeAgentCellStatesAndPlainIcons(t *testing.T) {
-	previousNerd := nerdFontEnabled
-	defer func() { nerdFontEnabled = previousNerd }()
-	nerdFontEnabled = true
+	previous := glyphMode
+	defer func() { glyphMode = previous }()
+	glyphMode = glyphsNerd
 	t.Setenv("JUMPMUX_PLAIN", "1")
 	now := time.Now()
 	for _, test := range []struct {
@@ -414,8 +437,8 @@ func TestWorktreeAgentCellStatesAndPlainIcons(t *testing.T) {
 }
 
 func TestAgentRowsFitNarrowWidthsWithNerdAndPlainIcons(t *testing.T) {
-	previousNerd := nerdFontEnabled
-	defer func() { nerdFontEnabled = previousNerd }()
+	previous := glyphMode
+	defer func() { glyphMode = previous }()
 	for _, test := range []struct {
 		name  string
 		plain string
@@ -424,16 +447,15 @@ func TestAgentRowsFitNarrowWidthsWithNerdAndPlainIcons(t *testing.T) {
 		{name: "plain", plain: "1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			nerdFontEnabled = true
+			glyphMode = glyphsNerd
 			t.Setenv("JUMPMUX_PLAIN", test.plain)
 			model := newDashboard("/repo")
+			glyphMode = glyphsNerd
 			model.width, model.height = 40, 12
 			agent := item{kind: "session", target: "%1", cwd: "/repo", title: "agent"}
 			model.agents = []item{agent}
 			model.agentGit[agent.cwd] = item{gitLoaded: true, dirty: true, added: 1, prNumber: 42, prState: "OPEN", prCheck: checkFailure}
-			rows := model.rows()
-			columns := model.columns(model.width, rows)
-			for _, line := range []string{model.tableHeader(model.width, columns), model.tableRow(rows[0], 1, model.width, columns)} {
+			for _, line := range model.renderTree(model.width, 3) {
 				if got := ansi.StringWidth(line); got != model.width {
 					t.Fatalf("narrow %s line width = %d, want %d: %q", test.name, got, model.width, line)
 				}
@@ -449,11 +471,6 @@ func TestAgentFilterAndPreviewIncludeSessionMetadata(t *testing.T) {
 	if rows := model.rows(); len(rows) != 1 || rows[0].title != "keep title" {
 		t.Fatalf("agent session filter changed Title or excluded row: %#v", rows)
 	}
-	model.tab = tabWorktrees
-	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", muxSessionName: "dev"}}
-	if rows := model.rows(); len(rows) != 0 {
-		t.Fatalf("worktree filter matched tmux session metadata: %#v", rows)
-	}
 	writeFakeTmux(t, "printf '1\\t1\\noutput\\n'")
 	preview := loadAgentPreview(model.agents[0], 1)().(previewMsg)
 	if plain := ansi.Strip(strings.Join(preview.lines, "\n")); !strings.Contains(plain, "Pane dev") || strings.Contains(preview.title, "dev") {
@@ -461,80 +478,70 @@ func TestAgentFilterAndPreviewIncludeSessionMetadata(t *testing.T) {
 	}
 }
 
-func TestAgentAndWorktreeIdentityTextStaysNeutral(t *testing.T) {
-	previousProfile := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(0)
-	defer lipgloss.SetColorProfile(previousProfile)
-	applyColorScheme(schemeDefault)
-
-	now := time.Now()
-	agentModel := newDashboard("/repo")
-	agentModel.width, agentModel.height, agentModel.index = 100, 20, 1
-	agent := item{kind: "session", target: "%1", cwd: "/repo", title: "agent-title", status: "done", updated: now.Add(-staleThreshold - time.Minute)}
-	agentModel.agents = []item{agent}
-	agentModel.agentGit[agent.cwd] = item{gitLoaded: true}
-	agentRow := agentModel.tableRow(agent, 0, agentModel.width, agentModel.columns(agentModel.width, agentModel.rows()))
-	neutralPrefix := strings.SplitN(textStyle.Render("probe"), "probe", 2)[0]
-	mutedPrefix := strings.SplitN(mutedStyle.Render("probe"), "probe", 2)[0]
-	successPrefix := strings.SplitN(successStyle.Render("probe"), "probe", 2)[0]
-	if !strings.Contains(agentRow, neutralPrefix+agent.title) || strings.Contains(agentRow, mutedPrefix+agent.title) || strings.Contains(agentRow, successPrefix+agent.title) {
-		t.Fatalf("Agent identity is not neutral: %q", agentRow)
-	}
-
-	worktreeModel := newDashboard("/repo")
-	worktreeModel.width, worktreeModel.height, worktreeModel.index, worktreeModel.tab = 100, 20, 1, tabWorktrees
-	worktreeModel.agentsLoaded = true
-	worktree := item{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", gitLoaded: true, sessionTitle: "worktree-agent", status: "done", updated: now.Add(-staleThreshold - time.Minute), muxWindowID: "@1"}
-	worktreeModel.worktrees = []item{worktree}
-	worktreeRow := worktreeModel.tableRow(worktree, 0, worktreeModel.width, worktreeModel.columns(worktreeModel.width, worktreeModel.rows()))
-	if !strings.Contains(worktreeRow, neutralPrefix+" "+worktree.sessionTitle) || strings.Contains(worktreeRow, mutedPrefix+" "+worktree.sessionTitle) || strings.Contains(worktreeRow, successPrefix+" "+worktree.sessionTitle) {
-		t.Fatalf("Worktree Agent identity is not neutral: %q", worktreeRow)
-	}
-	infoPrefix := strings.SplitN(infoStyle.Render("probe"), "probe", 2)[0]
-	if strings.Contains(worktreeRow, infoPrefix+"●") || !strings.Contains(worktreeRow, mutedPrefix+"●") {
-		t.Fatalf("Worktree Mux marker is not muted: %q", worktreeRow)
-	}
-}
-
 func TestSelectedRowsPreserveGitStyle(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height = 100, 30
+	model.width, model.height = 120, 30
 	worktree := item{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", gitLoaded: true, dirty: true, added: 2}
 	model.worktrees = []item{worktree}
-	styledIcon := accentStyle.Render(dashboardIcon(gitDiffIcon, "*"))
-
-	for _, tab := range []int{0, 1} {
-		model.tab = tab
-		if tab == 0 {
-			model.agents = []item{{kind: "session", target: "%1", cwd: "/repo"}}
+	plainCell := compactGitStatusCell(worktree, 12, model.now, nil)
+	for _, rows := range [][]item{nil, {{kind: "session", target: "%1", cwd: "/repo"}}} {
+		model.agents = rows
+		attachAgentsToWorktrees(model.worktrees, rows)
+		row := treeLine(model, model.rows()[0], 0, model.width)
+		// The Git cell keeps its own colors under the selection background.
+		for _, span := range gitStatusSpans(worktree, model.now, true) {
+			if styled := paint(span.style, span.text); styled != span.text && !strings.Contains(row, styled) {
+				t.Fatalf("selected %s row lost Git styling %q: %q", model.rows()[0].kind, styled, row)
+			}
 		}
-		rows := model.rows()
-		row := model.tableRow(rows[0], 0, model.width, model.columns(model.width, rows))
-		if styledIcon != gitDiffIcon && !strings.Contains(row, styledIcon) {
-			t.Fatalf("tab %d selected row lost Git styling: %q", tab, row)
+		if !strings.Contains(ansi.Strip(row), strings.TrimSpace(ansi.Strip(plainCell))) {
+			t.Fatalf("selected row lacks the Git cell: %q", ansi.Strip(row))
 		}
-		backgroundPrefix := strings.SplitN(selectedStyle.Render("probe"), "probe", 2)[0]
+		backgroundPrefix := strings.SplitN(paint(lipgloss.NewStyle().Background(selectedColor), "probe"), "probe", 2)[0]
 		if backgroundPrefix != "" && strings.Count(row, backgroundPrefix) < 3 {
-			t.Fatalf("tab %d selected background is not continuous: %q", tab, row)
+			t.Fatalf("selected background is not continuous: %q", row)
 		}
 	}
 }
 
-func TestAgentJumpNumbersStopAtNine(t *testing.T) {
+func TestAgentJumpNumbersStopAtNineAndStayWithTheAgent(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 140, 35
 	for index := range 11 {
-		model.agents = append(model.agents, item{kind: "session", target: fmt.Sprintf("%%%d", index), cwd: fmt.Sprintf("/repo/%d", index), gitLoaded: true})
+		model.allAgents = append(model.allAgents, item{kind: "session", target: fmt.Sprintf("%%%d", index), cwd: fmt.Sprintf("/repo/%d", index), gitLoaded: true})
 	}
-	columns := model.columns(model.width, model.rows())
-	if row := ansi.Strip(model.tableRow(model.agents[8], 8, model.width, columns)); !strings.HasPrefix(row, "  9 ") {
-		t.Fatalf("ninth jump key = %q", row[:min(len(row), 8)])
-	}
-	for _, index := range []int{9, 10} {
-		row := ansi.Strip(model.tableRow(model.agents[index], index, model.width, columns))
-		if !strings.HasPrefix(row, "    ") {
-			t.Fatalf("row %d repeated a jump number: %q", index+1, row[:min(len(row), 8)])
+	model.applyAgentScope()
+	numbers := func() map[string]int {
+		got := map[string]int{}
+		for index, row := range model.rows() {
+			got[row.target] = model.jumpNumber(row, index)
 		}
+		return got
+	}
+	got := numbers()
+	for index := range 11 {
+		want := index + 1
+		if index >= 9 {
+			want = 0
+		}
+		if number := got[fmt.Sprintf("%%%d", index)]; number != want {
+			t.Fatalf("agent %d number = %d, want %d", index, number, want)
+		}
+	}
+	// The ninth agent's row shows its digit in the gutter.
+	for index, row := range model.rows() {
+		if row.target == "%8" {
+			if line := ansi.Strip(treeLine(model, row, index, model.width)); !strings.HasPrefix(line, "  9 ") && !strings.HasPrefix(line, " "+cursorGlyph()+"9 ") {
+				t.Fatalf("ninth jump key = %q", line[:min(len(line), 8)])
+			}
+		}
+	}
+	// A closed agent frees its number for the next new agent; the others keep theirs.
+	model.allAgents = append(slices.Clone(model.allAgents[1:]), item{kind: "session", target: "%new", cwd: "/repo/new"})
+	model.applyAgentScope()
+	// The freed number goes to the first agent without one.
+	if got := numbers(); got["%1"] != 2 || got["%8"] != 9 || got["%9"] != 1 || got["%10"] != 0 || got["%new"] != 0 {
+		t.Fatalf("numbers after a change = %v", got)
 	}
 }
 
@@ -545,7 +552,8 @@ func TestMouseClickChoosesRow(t *testing.T) {
 		{kind: "session", target: "first", cwd: "/repo"},
 		{kind: "session", target: "second", cwd: "/repo"},
 	}
-	click := tea.MouseMsg{X: 5, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
+	// The list starts on line 1, under the header band.
+	click := tea.MouseMsg{X: 5, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
 	updated, cmd := model.Update(click)
 	got := updated.(dashboardModel)
 	if got.index != 1 || cmd == nil {
@@ -586,15 +594,15 @@ func TestPreviewCommandsReturnUnstyledData(t *testing.T) {
 
 func TestHiddenPreviewMouseDoesNotFocusPreview(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.previewOverride[tabAgents] = 100, 30, -1
-	footerY := 2 + model.tableHeight()
+	model.width, model.height, model.previewOverride[tabTree] = 100, 30, -1
+	footerY := 1 + model.tableHeight()
 	for _, mouse := range []tea.MouseMsg{
 		{X: 5, Y: footerY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress},
 		{X: 5, Y: footerY, Button: tea.MouseButtonWheelDown},
 	} {
 		updated, _ := model.Update(mouse)
 		model = updated.(dashboardModel)
-		if model.previewFocused || model.previewOverride[tabAgents] != -1 {
+		if model.previewFocused || model.previewOverride[tabTree] != -1 {
 			t.Fatalf("hidden preview handled footer mouse: %#v", model)
 		}
 	}
@@ -602,15 +610,25 @@ func TestHiddenPreviewMouseDoesNotFocusPreview(t *testing.T) {
 
 func TestWidePreviewClampXUsesSplitWidth(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 160, 24, tabWorktrees
+	model.width, model.height, model.tab = 160, 24, tabTree
 	line := strings.Repeat("x", 197) + "END"
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo"}}
-	model.preview = previewData{target: "/repo", rightTitle: "Git Log", lines: []string{line}}
-	if got, want := model.clampX(1000), 167; got != want {
+	model.preview = previewData{target: "/repo", kind: "worktree", rightTitle: "Git Log", lines: []string{line}}
+	// The preview gets the 45% beside the list: 72 columns, 69 inside its border.
+	if got, want := model.clampX(1000), 200-69+1; !model.wideLayout() || model.previewRenderWidth() != 72 || got != want {
 		t.Fatalf("wide preview clamp = %d, want %d", got, want)
 	}
+}
+
+// The preview beside the list should pan far enough to show a long line's end.
+func TestWidePreviewPansToLineEnd(t *testing.T) {
+	model := newDashboard("/repo")
+	model.width, model.height, model.tab = 160, 24, tabTree
+	line := strings.Repeat("x", 197) + "END"
+	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo"}}
+	model.preview = previewData{target: "/repo", kind: "worktree", lines: []string{line}}
 	model.xOffset = model.clampX(1000)
-	if preview := ansi.Strip(model.renderPreview(model.previewRenderWidth())); !strings.Contains(preview, "END") {
+	if preview := ansi.Strip(strings.Join(model.renderPreviewLines(model.previewRenderWidth(), model.contentHeight(), true), "\n")); !strings.Contains(preview, "END") {
 		t.Fatalf("wide preview could not pan to end:\n%s", preview)
 	}
 }
@@ -671,7 +689,7 @@ func TestSmallTerminalAndFilterState(t *testing.T) {
 	updated, _ = model.switchTab(1)
 	model = updated.(dashboardModel)
 	if model.query != "" {
-		t.Fatalf("agent filter leaked to worktrees: %q", model.query)
+		t.Fatalf("Tree filter leaked to Sessions: %q", model.query)
 	}
 	updated, _ = model.switchTab(0)
 	model = updated.(dashboardModel)
@@ -682,21 +700,21 @@ func TestSmallTerminalAndFilterState(t *testing.T) {
 	model.filter = true
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(dashboardModel)
-	if model.tab != tabWorktrees || model.filter {
-		t.Fatalf("Tab did not leave Agents filtering for Worktrees: %#v", model)
+	if model.tab != tabSessions || model.filter {
+		t.Fatalf("Tab did not leave Tree filtering for Sessions: tab %d filter %v", model.tab, model.filter)
 	}
 	model.filter = true
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(dashboardModel)
-	if model.tab != tabSessions || model.filter {
-		t.Fatalf("Tab did not leave Worktrees filtering for Sessions: %#v", model)
+	if model.tab != tabThreads || model.filter {
+		t.Fatalf("Tab did not leave Sessions search for History: tab %d filter %v", model.tab, model.filter)
 	}
 }
 
 func TestPreviewRefreshPreservesScroll(t *testing.T) {
 	model := newDashboard("/repo")
 	model.agents = []item{{kind: "session", target: "agent", cwd: "/repo"}}
-	lines := make([]string, 20)
+	lines := make([]string, 60)
 	model.preview = previewData{target: "agent", lines: lines}
 	model.previewOffset, model.previewRequest = 4, 2
 	updated, _ := model.Update(previewMsg(previewData{request: 2, target: "agent", lines: lines}))
@@ -708,20 +726,24 @@ func TestPreviewRefreshPreservesScroll(t *testing.T) {
 func TestDashboardEmptyAndErrorStates(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 80, 24
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "Loading live agents") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "Loading agents and worktrees") {
 		t.Fatalf("missing loading state:\n%s", view)
 	}
-	model.agentsLoaded = true
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "No live agents") || strings.Contains(view, "Loading…\n") {
+	model.agentsLoaded, model.worktreesLoaded = true, true
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "No agents or worktrees. Press c to start an agent") || strings.Contains(view, "Loading") {
 		t.Fatalf("missing loaded-empty state:\n%s", view)
 	}
+	model.treeBoard = true
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "No live agents. Press v b to show the list.") {
+		t.Fatalf("missing empty board state:\n%s", view)
+	}
 	model.scope = scopeSession
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "No agents in this tmux session. Press s to show all.") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "No agents in this tmux session. Press v s to show all.") {
 		t.Fatalf("missing session-scoped empty state:\n%s", view)
 	}
-	model.scope = scopeAll
+	model.scope, model.treeBoard = scopeAll, false
 	model.query = "missing"
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "No matches for /missing") || !strings.Contains(view, "Filter:missing") {
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "No matches for /missing. Esc clears search.") || !strings.Contains(view, "/missing  ") {
 		t.Fatalf("missing filtered-empty state:\n%s", view)
 	}
 	model.agentErr = errors.New("tmux unavailable")
@@ -778,19 +800,19 @@ func TestDashboardOpenQuitsOnlyAfterSuccessfulJump(t *testing.T) {
 		tab  int
 		item item
 	}{
-		{"agent", tabAgents, item{kind: "session", target: "%1", pane: "%1"}},
-		{"worktree", tabWorktrees, item{kind: "worktree", target: "/repo", cwd: "/repo"}},
+		{"agent", tabTree, item{kind: "session", target: "%1", pane: "%1"}},
+		{"worktree", tabTree, item{kind: "worktree", target: "/repo", cwd: "/repo"}},
 		{"session", tabSessions, item{kind: "tmux-session", target: "dev"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			model := newDashboard("/repo")
 			model.tab = test.tab
-			switch test.tab {
-			case tabAgents:
+			switch test.item.kind {
+			case "session":
 				model.agents = []item{test.item}
-			case tabWorktrees:
+			case "worktree":
 				model.worktrees = []item{test.item}
-			case tabSessions:
+			default:
 				model.sessions = []item{test.item}
 			}
 			updated, command := model.executeAction(menuOpen)
@@ -836,7 +858,7 @@ func TestDashboardBlocksNonSearchModalMouseAndClearsDoubleClick(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 100, 30
 	model.agents = []item{{kind: "session", target: "one", cwd: "/repo"}, {kind: "session", target: "two", cwd: "/other"}}
-	click := tea.MouseMsg{X: 5, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
+	click := tea.MouseMsg{X: 5, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
 	for _, state := range []func(*dashboardModel){
 		func(m *dashboardModel) { m.help = true },
 		func(m *dashboardModel) { m.action = actionRunning },
@@ -848,10 +870,10 @@ func TestDashboardBlocksNonSearchModalMouseAndClearsDoubleClick(t *testing.T) {
 			t.Fatalf("modal mouse changed selection to %d", got)
 		}
 	}
-	model.tab = 1
+	model.agents = nil
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}}
 	model.index, model.lastClickTarget, model.lastClickAt = 1, "/feature", time.Now()
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	model = updated.(dashboardModel)
 	if model.lastClickTarget != "" || !model.lastClickAt.IsZero() {
 		t.Fatal("opening removal confirmation retained double-click state")
@@ -860,15 +882,20 @@ func TestDashboardBlocksNonSearchModalMouseAndClearsDoubleClick(t *testing.T) {
 
 func TestDashboardPanelFocusAndHelpScroll(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 120, 20, 1
+	model.width, model.height, model.tab = 120, 20, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
+	// Outside the diff view the preview is one panel.
 	model.preview = previewData{target: "/repo", title: "Status", lines: make([]string, 30), rightTitle: "Git Log", rightLines: make([]string, 30)}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyShiftRight})
-	model = updated.(dashboardModel)
-	if model.panelFocus != panelRight || !strings.Contains(ansi.Strip(model.View()), "▶ Git Log") {
-		t.Fatalf("right preview panel was not structurally focused: %#v", model)
+	if got := updated.(dashboardModel); got.panelFocus != panelLeft || got.hasRightPanel() {
+		t.Fatal("Shift+→ focused a right panel outside the diff view")
 	}
 	model.diff, model.preview = true, previewData{target: "/repo", title: "WIP", lines: make([]string, 30), rightLines: make([]string, 30)}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyShiftRight})
+	model = updated.(dashboardModel)
+	if model.panelFocus != panelRight || !strings.Contains(ansi.Strip(model.View()), "▶ Files (30)") {
+		t.Fatalf("diff Files panel was not focused: %d", model.panelFocus)
+	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	model = updated.(dashboardModel)
 	if model.rightOffset != 1 || model.diffOff != 0 {
@@ -888,7 +915,7 @@ func TestDashboardPanelFocusAndHelpScroll(t *testing.T) {
 	model.width, model.height, model.help = 40, 10, true
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	model = updated.(dashboardModel)
-	if model.helpOffset == 0 || !strings.Contains(ansi.Strip(model.View()), "Help · Keys (") || !strings.Contains(ansi.Strip(model.View()), "j/k Scroll") || !strings.Contains(ansi.Strip(model.View()), "q Quit") {
+	if model.helpOffset == 0 || !strings.Contains(ansi.Strip(model.View()), "Help · Keys (") || !strings.Contains(ansi.Strip(model.View()), "j/k scroll") || !strings.Contains(ansi.Strip(model.View()), "q quit") {
 		t.Fatalf("small help did not scroll with close guidance: %#v\n%s", model, model.View())
 	}
 	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: 4, Button: tea.MouseButtonWheelDown})
@@ -918,7 +945,7 @@ func TestDashboardDiffOffsetsAndMinimumLayout(t *testing.T) {
 
 	model.width, model.height, model.diff, model.action = 40, 10, false, actionAddWorktree
 	footer := ansi.Strip(model.renderFooter(40))
-	if !strings.Contains(footer, "↵ Create") || !strings.Contains(footer, "Esc Cancel") || ansi.StringWidth(footer) != 40 {
+	if !strings.Contains(footer, "↵ create") || !strings.Contains(footer, "esc cancel") || ansi.StringWidth(footer) != 40 {
 		t.Fatalf("minimum-width add footer = %q", footer)
 	}
 
@@ -926,12 +953,12 @@ func TestDashboardDiffOffsetsAndMinimumLayout(t *testing.T) {
 		action dashboardAction
 		want   []string
 	}{
-		{actionRemoveWorktree, []string{" No uncommitted changes", "The branch stays.", "Enter Remove Esc Cancel"}},
-		{actionRemoveSession, []string{"Will kill tmux session dev.", "Configured entry stays in config.toml.", "Enter Remove Esc Cancel"}},
-		{actionCleanupWorktree, []string{"Will remove stale record /feature.", "Other worktrees and the branch stay.", "Enter Clean up Esc"}},
-		{actionRemoveAgent, []string{"Will close Pi in tmux pane %7.", "Other panes and the worktree stay.", "Remove agent", "Remove dev?"}},
-		{actionRebaseWorktree, []string{"Will rebase feature", "Commits may be rewritten.", "Enter Rebase Esc Cancel"}},
-		{actionMergeWorktree, []string{"Will merge feature", "Needs clean worktrees; keeps it.", "Enter Merge Esc Cancel"}},
+		{actionRemoveWorktree, []string{" No uncommitted changes", "The branch stays.", "↵ remove  esc cancel"}},
+		{actionRemoveSession, []string{"Will kill tmux session dev.", "Configured entry stays in config.toml.", "↵ kill  esc cancel"}},
+		{actionCleanupWorktree, []string{"Will remove stale record /feature.", "Other worktrees and the branch stay.", "↵ erase  esc cancel"}},
+		{actionRemoveAgent, []string{"Will close Pi in tmux pane %7.", "Other panes and the worktree stay.", "close agent", "↵ close  esc cancel"}},
+		{actionRebaseWorktree, []string{"Will rebase feature", "Commits may be rewritten.", "↵ rebase  esc cancel"}},
+		{actionMergeWorktree, []string{"Will merge feature", "Needs clean worktrees; keeps it.", "↵ merge  esc cancel"}},
 	} {
 		model.action, model.actionTarget = test.action, item{branch: "feature", cwd: "/feature", title: "dev", pane: "%7"}
 		model.removeChanges = &worktreeChanges{}
@@ -952,8 +979,8 @@ func TestDashboardDiffOffsetsAndMinimumLayout(t *testing.T) {
 	}
 
 	model.width, model.action = 80, actionRemoveSession
-	if !model.confirmationNeedsFullHeight() || !strings.Contains(ansi.Strip(model.View()), "Will kill tmux session dev.") {
-		t.Fatalf("80x10 confirmation remained clipped:\n%s", model.View())
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "Will kill tmux session dev.") || !strings.Contains(view, "Kill dev?") {
+		t.Fatalf("80x10 confirmation remained clipped:\n%s", view)
 	}
 }
 
@@ -963,7 +990,7 @@ func TestDashboardCyclesSessionsTab(t *testing.T) {
 	model.agents = []item{{kind: "session", target: "%1", cwd: "/repo"}}
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo"}}
 	model.sessions = []item{{kind: "tmux-session", target: "dev", title: "dev", cwd: "/repo", sessionSource: "config"}, {kind: "tmux-session", target: "ops", title: "ops", cwd: "/ops", sessionSource: "config"}}
-	for _, tab := range []int{tabWorktrees, tabSessions} {
+	for _, tab := range []int{tabThreads, tabSessions} {
 		updated, _ := model.switchTab(tab)
 		model = updated.(dashboardModel)
 		if model.tab != tab {
@@ -971,15 +998,12 @@ func TestDashboardCyclesSessionsTab(t *testing.T) {
 		}
 	}
 	model.index = 1
-	updated, _ := model.switchTab(tabAgents)
+	updated, _ := model.switchTab(tabTree)
 	model = updated.(dashboardModel)
 	updated, _ = model.switchTab(tabSessions)
 	model = updated.(dashboardModel)
 	if model.index != 1 || model.selectedTarget() != "ops" {
 		t.Fatalf("session selection was not restored: index=%d target=%q", model.index, model.selectedTarget())
-	}
-	if labels := model.tabLabels(); len(labels) != tabCount {
-		t.Fatalf("tab labels = %#v", labels)
 	}
 }
 
@@ -1013,7 +1037,7 @@ func TestSessionFilters(t *testing.T) {
 	for _, want := range []sessionFilter{sessionFilterLive, sessionFilterInactive, sessionFilterConfigured, sessionFilterDiscovered, sessionFilterAll} {
 		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
 		model = updated.(dashboardModel)
-		if model.sessionFilter != want || !strings.Contains(ansi.Strip(model.tabLabels()[tabSessions]), want.label()) {
+		if model.sessionFilter != want || !strings.Contains(ansi.Strip(model.modePill()), strings.ToLower(want.label())) {
 			t.Fatalf("Ctrl+f filter = %s, want %s", model.sessionFilter.label(), want.label())
 		}
 	}
@@ -1026,11 +1050,11 @@ func TestSessionSearchFooterFits(t *testing.T) {
 		model.filterInputs[tabSessions].SetValue("x")
 		model.sessions = []item{{kind: "tmux-session", target: "live", title: "live", muxSessionID: "$1"}}
 		footer := ansi.Strip(model.renderFooter(width))
-		if ansi.StringWidth(footer) != width || !strings.Contains(footer, "search: x") || !strings.Contains(footer, "Esc Clear") || !strings.Contains(footer, "^c Quit") {
+		if ansi.StringWidth(footer) != width || !strings.Contains(footer, " search  x") || !strings.Contains(footer, "esc clear") {
 			t.Fatalf("width %d search footer = %q (%d cells)", width, footer, ansi.StringWidth(footer))
 		}
-		if width >= 80 && !strings.Contains(footer, "^j/k/n/p Move") {
-			t.Fatalf("width %d search footer omits navigation: %q", width, footer)
+		if width >= 60 && !strings.Contains(footer, "0 matches") {
+			t.Fatalf("width %d search footer omits the count: %q", width, footer)
 		}
 	}
 }
@@ -1040,20 +1064,18 @@ func TestSessionFootersShowActualBindings(t *testing.T) {
 	model.width, model.height, model.tab = 180, 20, tabSessions
 	model.sessions = []item{{kind: "tmux-session", target: "live", title: "live", muxSessionID: "$1"}}
 	footer := ansi.Strip(model.renderFooter(model.width))
-	for _, want := range []string{"^g Grouped", "^r Remove"} {
+	for _, want := range []string{"↵ open", "^f filter", "^g grouped", "^r kill", "␣ actions", "^c quit"} {
 		if !strings.Contains(footer, want) {
 			t.Fatalf("session footer missing %q: %s", want, footer)
 		}
 	}
-	if strings.Contains(footer, "^r Grouped") || strings.Contains(footer, "^d Remove") {
+	if strings.Contains(footer, "^d") || strings.Contains(footer, "? keys") {
 		t.Fatalf("session footer shows stale bindings: %s", footer)
 	}
-
-	model.filter, model.query = true, "l"
-	model.filterInputs[tabSessions].SetValue("l")
-	footer = ansi.Strip(model.renderFooter(model.width))
-	if !strings.Contains(footer, "^r Remove") || strings.Contains(footer, "^d Remove") {
-		t.Fatalf("session search footer shows stale removal binding: %s", footer)
+	// An inactive session cannot be killed, so the hint goes.
+	model.sessions[0].muxSessionID = ""
+	if footer = ansi.Strip(model.renderFooter(model.width)); strings.Contains(footer, "^r kill") {
+		t.Fatalf("inactive session footer offers kill: %s", footer)
 	}
 }
 
@@ -1073,7 +1095,7 @@ func TestSearchAcceptsQuestionAndPreviewResizeKeys(t *testing.T) {
 
 	model = newDashboard("/repo")
 	model.width, model.height, model.filter = 100, 20, true
-	model.filterInputs[tabAgents].Focus()
+	model.filterInputs[tabTree].Focus()
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	model = updated.(dashboardModel)
 	if model.help || model.query != "?" {
@@ -1082,6 +1104,7 @@ func TestSearchAcceptsQuestionAndPreviewResizeKeys(t *testing.T) {
 }
 
 func TestDashboardNavigationPreviewModesAndWideLayout(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // Ctrl+t saves the preview setting
 	model := newDashboard("/repo")
 	model.width, model.height = 80, 20
 	model.agents = []item{{kind: "session", target: "one", cwd: "/repo"}, {kind: "session", target: "two", cwd: "/two"}}
@@ -1103,13 +1126,13 @@ func TestDashboardNavigationPreviewModesAndWideLayout(t *testing.T) {
 	model = newDashboard("/repo")
 	model.width, model.height, model.tab = 40, 12, tabSessions
 	model.sessions = []item{{kind: "tmux-session", target: "dev", title: "dev", muxSessionID: "$1"}}
-	if strings.Contains(ansi.Strip(model.View()), "Preview") {
+	if model.previewShown() || strings.Contains(ansi.Strip(model.View()), "── ") {
 		t.Fatal("narrow dashboard showed the default preview")
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
 	model = updated.(dashboardModel)
-	if model.previewOverride[tabSessions] != 1 || !strings.Contains(ansi.Strip(model.View()), "Preview") {
-		t.Fatalf("Ctrl+t did not force a narrow preview: %#v", model.previewOverride)
+	if model.previewOverride[tabSessions] != 1 || !strings.Contains(ansi.Strip(model.View()), "── dev ") {
+		t.Fatalf("Ctrl+t did not force a narrow preview: %#v\n%s", model.previewOverride, ansi.Strip(model.View()))
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 	model = updated.(dashboardModel)
@@ -1122,7 +1145,7 @@ func TestDashboardNavigationPreviewModesAndWideLayout(t *testing.T) {
 		labels[index] = actions[index].label
 	}
 	actionLabels := strings.Join(labels, ",")
-	if !strings.Contains(actionLabels, "Open") || !strings.Contains(actionLabels, "Remove") || strings.Contains(actionLabels, "Diff") {
+	if !strings.Contains(actionLabels, "open") || !strings.Contains(actionLabels, "kill session") || strings.Contains(actionLabels, "diff") {
 		t.Fatalf("invalid session action menu: %s", actionLabels)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -1146,14 +1169,20 @@ func TestDashboardNavigationPreviewModesAndWideLayout(t *testing.T) {
 	}
 
 	model = newDashboard("/repo")
-	model.width, model.height, model.tab = 140, 20, tabWorktrees
+	model.width, model.height, model.tab = 160, 20, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
-	model.preview = previewData{target: "/repo", title: "repo", lines: []string{"preview"}}
+	model.preview = previewData{target: "/repo", kind: "worktree", title: "repo", lines: []string{"preview"}}
 	view := ansi.Strip(model.View())
-	if !model.wideLayout() || !strings.Contains(view, "# Project") || !strings.Contains(view, "preview") {
+	if !model.wideLayout() || !strings.Contains(view, "main") || !strings.Contains(view, "│ repo › main") || !strings.Contains(view, "preview") {
 		t.Fatalf("wide layout is not readable:\n%s", view)
 	}
-	updated, _ = model.Update(tea.MouseMsg{X: 139, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	// Below 160 columns the preview goes under the list.
+	narrow := model
+	narrow.width = 159
+	if narrow.wideLayout() {
+		t.Fatal("159 columns used the wide layout")
+	}
+	updated, _ = model.Update(tea.MouseMsg{X: 150, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if got := updated.(dashboardModel); !got.previewFocused {
 		t.Fatal("wide preview click did not focus the preview")
 	}
@@ -1217,30 +1246,33 @@ func TestSessionSearchClearsActionErrorAndSupportsMouse(t *testing.T) {
 	if model.err != nil || model.query != "o" {
 		t.Fatalf("search input = query %q, err %v", model.query, model.err)
 	}
-	updated, _ = model.Update(tea.MouseMsg{X: 3, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	updated, _ = model.Update(tea.MouseMsg{X: 3, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	model = updated.(dashboardModel)
 	if model.index != 1 {
 		t.Fatalf("search mouse selection index = %d", model.index)
 	}
-	x := model.tabHitboxes()[tabAgents][0]
+	x := model.tabHitboxes()[tabTree][0]
 	updated, _ = model.Update(tea.MouseMsg{X: x, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if got := updated.(dashboardModel); got.tab != tabAgents || got.filter {
+	if got := updated.(dashboardModel); got.tab != tabTree || got.filter {
 		t.Fatalf("search tab click did not leave search: tab %d filter %v", got.tab, got.filter)
 	}
 }
 
-func TestWideWorktreePreviewPanelFocus(t *testing.T) {
+func TestWideWorktreePreviewListsCommitsUnderStatus(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 160, 24, tabWorktrees
+	model.width, model.height, model.tab = 160, 24, tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
-	model.preview = previewData{target: "/repo", kind: "worktree", title: "main", lines: []string{"status"}, rightTitle: "Git Log", rightLines: []string{"commit"}}
-	if !model.wideLayout() || !model.hasRightPanel() {
-		t.Fatalf("wide worktree preview has no split: table=%d preview=%d", model.wideTableWidth(), model.previewRenderWidth())
+	model.preview = previewData{target: "/repo", kind: "worktree", title: "main", lines: []string{"status"}, rightTitle: "Git Log", rightLines: []string{"abc123\t1 minute ago\tcommit"}}
+	if !model.wideLayout() || model.hasRightPanel() {
+		t.Fatalf("wide worktree preview: wide %v, split %v", model.wideLayout(), model.hasRightPanel())
+	}
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "status") || !strings.Contains(view, "Recent commits") || !strings.Contains(view, "commit") {
+		t.Fatalf("wide worktree preview:\n%s", view)
 	}
 	updated, _ := model.Update(tea.MouseMsg{X: 150, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	model = updated.(dashboardModel)
-	if !model.previewFocused || model.panelFocus != panelRight {
-		t.Fatalf("wide right panel focus = preview:%v panel:%d", model.previewFocused, model.panelFocus)
+	if !model.previewFocused || model.panelFocus != panelLeft {
+		t.Fatalf("wide preview focus = preview:%v panel:%d", model.previewFocused, model.panelFocus)
 	}
 }
 
@@ -1295,42 +1327,58 @@ func TestDashboardWidthAndUnicodeSafety(t *testing.T) {
 	}
 }
 
-func TestModeLabelMovesToHeader(t *testing.T) {
+func TestStatusBarPillNamesTheMode(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height = 100, 20
-	browseHeader := ansi.Strip(model.renderHeader(model.width))
-	if strings.Contains(browseHeader, "BROWSE") || strings.Contains(ansi.Strip(model.renderFooter(model.width)), "BROWSE") {
-		t.Fatalf("default mode rendered: header=%q footer=%q", browseHeader, ansi.Strip(model.renderFooter(model.width)))
+	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.HasPrefix(footer, "  all ") {
+		t.Fatalf("default pill: footer=%q", footer)
 	}
 
-	if state := model.refreshState(); state != "refreshing" {
+	if state := model.refreshState(); state != "refreshing" || !strings.Contains(ansi.Strip(model.renderHeader(model.width)), "refreshing") {
 		t.Fatalf("initial refresh state = %q", state)
 	}
 	model.agentsLoaded = true
-	model.lastRefresh[tabAgents] = model.now
+	model.agentsRefreshed = model.now
 	if state := model.refreshState(); state != "" {
 		t.Fatalf("background refresh state = %q", state)
 	}
 	model.agentsInFlight = false
-	if header := ansi.Strip(model.renderHeader(model.width)); strings.Contains(header, "updated") {
+	if header := ansi.Strip(model.renderHeader(model.width)); strings.Contains(header, "updated") || strings.Contains(header, "refreshing") {
 		t.Fatalf("healthy refresh rendered: %q", header)
 	}
-
-	model.filter = true
-	searchHeader := ansi.Strip(model.renderHeader(model.width))
-	if !strings.Contains(searchHeader, "SEARCH") || strings.Contains(ansi.Strip(model.renderFooter(model.width)), "SEARCH") {
-		t.Fatalf("SEARCH placement: header=%q footer=%q", searchHeader, ansi.Strip(model.renderFooter(model.width)))
+	model.now = model.now.Add(staleThreshold + time.Second)
+	if state := model.refreshState(); state != "stale" {
+		t.Fatalf("old refresh state = %q", state)
 	}
 
-	model.width = 40
-	narrowHeader := ansi.Strip(model.renderHeader(model.width))
-	if !strings.Contains(narrowHeader, "SEARCH") {
-		t.Fatalf("narrow header dropped mode: %q", narrowHeader)
+	// The mode is in the status bar, never the header, at every width.
+	model.filter = true
+	for _, width := range []int{100, 40} {
+		if footer, header := ansi.Strip(model.renderFooter(width)), ansi.Strip(model.renderHeader(width)); !strings.HasPrefix(footer, "  / ") || strings.Contains(header, " / ") {
+			t.Fatalf("search pill at %d: header=%q footer=%q", width, header, footer)
+		}
+	}
+	model.filter = false
+	for pill, set := range map[string]func(*dashboardModel){
+		"needs you": func(m *dashboardModel) { m.treeLens = lensNeeds },
+		"board":     func(m *dashboardModel) { m.treeBoard = true },
+		"error":     func(m *dashboardModel) { m.err = errors.New("boom") },
+		"close":     func(m *dashboardModel) { m.action, m.actionTarget = actionRemoveAgent, item{pane: "%1"} },
+		"remove": func(m *dashboardModel) {
+			m.action, m.actionTarget = actionRemoveWorktree, item{kind: "worktree", branch: "x"}
+		},
+		"reply": func(m *dashboardModel) { m.action = actionQuickPrompt },
+	} {
+		candidate := model
+		set(&candidate)
+		if footer := ansi.Strip(candidate.renderFooter(100)); !strings.HasPrefix(footer, "  "+pill+" ") {
+			t.Errorf("pill %q: footer = %q", pill, footer)
+		}
 	}
 }
 
 func TestHelpGroupsKeysAndLeadsWithCurrentTab(t *testing.T) {
-	for tab, title := range []string{"Agents tab", "Worktrees tab", "Sessions tab"} {
+	for tab, title := range []string{"Tree tab", "Sessions tab", "History tab"} {
 		model := newDashboard("/repo")
 		model.width, model.height, model.tab, model.help = 80, 30, tab, true
 		lines := model.helpLines()
@@ -1358,28 +1406,40 @@ func TestHelpGroupsKeysAndLeadsWithCurrentTab(t *testing.T) {
 	model := newDashboard("/repo")
 	model.width, model.height, model.help = 150, 44, true
 	view := ansi.Strip(model.View())
-	if !strings.Contains(view, "Help · Keys ") || strings.Contains(view, "j/k Scroll") {
+	if !strings.Contains(view, "Help · Keys ") || strings.Contains(view, "j/k scroll") {
 		t.Fatalf("wide help should fit without scrolling:\n%s", view)
 	}
-	if got := ansi.Strip(model.helpLines()[0]); !strings.Contains(got, "Agents tab") || !strings.Contains(got, "Everywhere") {
+	for _, section := range []string{"Tree tab", "Sessions tab", "History tab", "Everywhere", "Preview and diff", "Mouse"} {
+		if !strings.Contains(view, section) {
+			t.Fatalf("help lacks the %q section:\n%s", section, view)
+		}
+	}
+	// Sections balance by length, so which one heads the right column may change.
+	got := ansi.Strip(model.helpLines()[0])
+	right := slices.ContainsFunc([]string{"Sessions tab", "History tab", "Everywhere", "Preview and diff", "Mouse"}, func(title string) bool { return strings.Contains(got, title) })
+	if !strings.Contains(got, "Tree tab") || !right {
 		t.Fatalf("wide help did not use two columns: %q", got)
 	}
 }
 
 func TestPreviewToggleKeys(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // the toggle saves the preview setting
 	press := func(model dashboardModel, msg tea.KeyMsg) dashboardModel {
 		updated, _ := model.Update(msg)
 		return updated.(dashboardModel)
 	}
-	for _, tab := range []int{tabAgents, tabWorktrees} {
-		model := newDashboard("/repo")
-		model.width, model.height, model.tab = 120, 30, tab
-		if shown := model.previewShown(); press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}}).previewShown() == shown {
-			t.Fatalf("tab %d: v did not toggle the preview", tab)
-		}
+	// On Tree, v opens the view card; Ctrl+t toggles the preview.
+	model := newDashboard("/repo")
+	model.width, model.height = 120, 30
+	shown := model.previewShown()
+	if viewMenu := press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}}); viewMenu.previewShown() != shown || !viewMenu.actionMenu || viewMenu.menu != menuKindView {
+		t.Fatal("v toggled the preview instead of opening the view card")
+	}
+	if press(model, tea.KeyMsg{Type: tea.KeyCtrlT}).previewShown() == shown {
+		t.Fatal("Ctrl+t did not toggle the Tree preview")
 	}
 	// Ctrl+t toggles while searching, without touching the query.
-	for _, tab := range []int{tabAgents, tabSessions} {
+	for _, tab := range []int{tabTree, tabSessions} {
 		model := newDashboard("/repo")
 		model.width, model.height, model.tab = 120, 30, tab
 		model.filter, model.query = true, "ju"
@@ -1392,9 +1452,9 @@ func TestPreviewToggleKeys(t *testing.T) {
 		}
 	}
 	// On Sessions, v is a search letter.
-	model := newDashboard("/repo")
+	model = newDashboard("/repo")
 	model.width, model.height, model.tab = 120, 30, tabSessions
-	shown := model.previewShown()
+	shown = model.previewShown()
 	if model = press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}}); model.query != "v" || model.previewShown() != shown {
 		t.Fatalf("Sessions v: query %q, preview %v -> %v", model.query, shown, model.previewShown())
 	}
@@ -1403,27 +1463,28 @@ func TestPreviewToggleKeys(t *testing.T) {
 func TestDashboardFooterAndHeaderWidths(t *testing.T) {
 	for _, width := range []int{40, 60, 100, 120} {
 		model := newDashboard("/repo")
-		model.width, model.height, model.tab = width, 20, 1
+		model.width, model.height, model.tab = width, 20, tabTree
 		model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", prNumber: 42}}
 		footer := ansi.Strip(model.renderFooter(width))
-		for _, expected := range []string{"? Help", "q Quit"} {
+		for _, expected := range []string{"␣ actions", "? keys", "↵ open shell"} {
 			if !strings.Contains(footer, expected) {
 				t.Fatalf("width %d footer missing %q: %s", width, expected, footer)
 			}
 		}
-		if width >= 60 && !strings.Contains(footer, "d Diff") {
-			t.Fatalf("width %d footer missing d Diff: %s", width, footer)
+		if width >= 100 && !strings.Contains(footer, "d diff") {
+			t.Fatalf("width %d footer missing d diff: %s", width, footer)
 		}
-		if width >= 100 && !strings.Contains(footer, "p PR") {
-			t.Fatalf("width %d footer missing p PR: %s", width, footer)
+		// The pull request is a Space action, not a hint.
+		if strings.Contains(footer, "pull request") || ansi.StringWidth(footer) != width {
+			t.Fatalf("width %d footer = %q (%d cells)", width, footer, ansi.StringWidth(footer))
 		}
-		if ansi.StringWidth(footer) != width {
-			t.Fatalf("width %d footer width = %d", width, ansi.StringWidth(footer))
+		if header := ansi.Strip(model.renderHeader(width)); ansi.StringWidth(header) != width || !strings.Contains(header, "Tree") {
+			t.Fatalf("width %d header = %q", width, header)
 		}
 		model.err = errors.New("something went wrong")
 		footer = ansi.Strip(model.renderFooter(width))
-		if !strings.Contains(footer, "? Help") || !strings.Contains(footer, "q Quit") {
-			t.Fatalf("width %d error footer lost Help/Quit: %s", width, footer)
+		if !strings.Contains(footer, "Something went w") || !strings.Contains(footer, "esc dismiss") || ansi.StringWidth(footer) != width {
+			t.Fatalf("width %d error footer = %q", width, footer)
 		}
 	}
 
@@ -1434,7 +1495,14 @@ func TestDashboardFooterAndHeaderWidths(t *testing.T) {
 	if updated.(dashboardModel).tab != 0 {
 		t.Fatal("blank header space switched tabs")
 	}
-	for tab := tabWorktrees; tab < tabCount; tab++ {
+	// Each tab's hitbox covers its name in the header.
+	header := ansi.Strip(model.renderHeader(model.width))
+	for tab, box := range model.tabHitboxes() {
+		if got := header[box[0]:box[1]]; got != tabNames[tab] {
+			t.Fatalf("tab %d hitbox covers %q", tab, got)
+		}
+	}
+	for _, tab := range []int{tabSessions, tabThreads, tabTree} {
 		// Labels change width with the selected tab, so read the hitboxes again.
 		hitboxes := model.tabHitboxes()
 		updated, _ = model.Update(tea.MouseMsg{X: hitboxes[tab][0], Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
@@ -1468,7 +1536,7 @@ func TestDiffViewColorsHunksAndListsFiles(t *testing.T) {
 	model.preview = previewData{target: "/repo", title: "WIP: feature +1 -1", lines: []string{"diff --git a/x b/x", "@@ -1 +1 @@", "-old", "+new\x1b]52;c;evil\a"}, rightLines: []string{" M x"}}
 	view := model.View()
 	plain := ansi.Strip(view)
-	for _, want := range []string{"WIP: feature +1 -1", "-old", "+new", "Files (1)", " M x", "q/Esc Close"} {
+	for _, want := range []string{"WIP: feature +1 -1", "-old", "+new", "Files (1)", " M x", "q/Esc close"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("diff view missing %q:\n%s", want, plain)
 		}
@@ -1501,23 +1569,24 @@ func TestAgentsSharingAWorktreeAreDistinguishable(t *testing.T) {
 			t.Fatalf("agentWhere(%s) = %q, want %q", model.agents[index].target, got, want)
 		}
 	}
-	columns := model.columns(model.width, model.rows())
-	if row := ansi.Strip(model.tableRow(second, 1, model.width, columns)); !strings.Contains(row, "dev:2.1") {
-		t.Fatalf("agent row has no pane locator: %q", row)
+	// The preview names the pane of the selected agent.
+	if meta := ansi.Strip(model.previewMeta(second)); !strings.Contains(meta, "dev:2.1 (editor)") {
+		t.Fatalf("agent preview meta has no pane locator: %q", meta)
 	}
 
-	// Narrow terminals with long titles keep the locator and shorten the title.
+	// Narrow rows of agents with one title and one state differ by jump number.
 	long := []item{first, second}
 	for index := range long {
 		long[index].title = "π - fix multi agent locator truncation"
+		long[index].status, long[index].seen = "done", true
 	}
-	model.agents = long
+	model.allAgents = long
+	model.applyAgentScope()
 	model.width = 80
 	model.agentGit["/repo"] = item{gitLoaded: true, branch: "feature/multi-agent-locator", committedAdded: 120, committedRemoved: 40, ahead: 2, prNumber: 123}
-	columns = model.columns(model.width, model.rows())
-	firstRow := ansi.Strip(model.tableRow(long[0], 0, model.width, columns))
-	secondRow := ansi.Strip(model.tableRow(long[1], 1, model.width, columns))
-	if firstRow[2:] == secondRow[2:] || !strings.Contains(secondRow, "2.1") {
+	firstRow := ansi.Strip(treeLine(model, long[0], 0, model.width))
+	secondRow := ansi.Strip(treeLine(model, long[1], 1, model.width))
+	if firstRow[2:] == secondRow[2:] || ansi.StringWidth(firstRow) != 80 {
 		t.Fatalf("narrow agent rows are indistinguishable:\n%q\n%q", firstRow, secondRow)
 	}
 
@@ -1541,7 +1610,7 @@ func TestAgentsSharingAWorktreeAreDistinguishable(t *testing.T) {
 	// Git status must follow all metadata rows, including one line per agent,
 	// and refreshing the preview must not drop or duplicate lines.
 	worktreeModel := newDashboard("/repo")
-	worktreeModel.width, worktreeModel.height, worktreeModel.tab = 100, 30, tabWorktrees
+	worktreeModel.width, worktreeModel.height, worktreeModel.tab = 100, 30, tabTree
 	worktreeModel.worktrees = worktrees
 	worktreeModel.requestPreview(worktrees[0])
 	updated, _ := worktreeModel.Update(worktreeStatusMsg{request: worktreeModel.previewRequest, target: "/repo", status: " M changed.go"})
@@ -1642,7 +1711,7 @@ func TestAgentsOutsideTheLaunchSessionShowWhereTheyRun(t *testing.T) {
 	model.agentsLoaded, model.height = true, 24
 	for _, width := range []int{60, 80, 140, 180} {
 		for _, preview := range []bool{true, false} {
-			model.width, model.previewEnabled[tabAgents] = width, preview
+			model.width, model.previewEnabled[tabTree] = width, preview
 			for _, line := range strings.Split(ansi.Strip(model.View()), "\n") {
 				if got := ansi.StringWidth(line); got != width {
 					t.Fatalf("view line width at %d (preview %t) = %d: %q", width, preview, got, line)
@@ -1670,55 +1739,46 @@ func TestAgentRowsLeadWithTheTitleAndKeepWhere(t *testing.T) {
 		t.Fatalf("branches = %q", got)
 	}
 
+	// Columns leave in a fixed order as the list narrows: Git below 112, PR
+	// below 72, where the project moves into the title; below 52 the title goes.
 	for _, tc := range []struct {
-		width           int
-		present, absent []string
+		width                   int
+		project, git, pr, title bool
+		inline                  bool
 	}{
-		// The time is part of Status, so there is no Time column.
-		{140, []string{"# Project", "Status", "Title", "Branch", "Where", "Git", "PR"}, []string{"Time"}},
-		// Columns go least identifying first: Git, PR, Branch, Project.
-		{66, []string{"Title", "Project", "Branch", "Where", "PR"}, []string{"Git"}},
-		{56, []string{"Title", "Project", "Branch", "Where"}, []string{"Git", "PR"}},
-		{50, []string{"Title", "Project", "Where"}, []string{"Git", "PR", "Branch"}},
-		{40, []string{"Title", "Where"}, []string{"Git", "PR", "Branch", "Project"}},
+		{140, true, true, true, true, false},
+		{100, true, false, true, true, false},
+		{66, false, false, false, true, true},
+		{50, false, false, false, false, false},
+		{40, false, false, false, false, false},
 	} {
-		columns := model.columns(tc.width, model.rows())
-		header := ansi.Strip(model.tableHeader(tc.width, columns))
-		for _, want := range tc.present {
-			if !strings.Contains(header, want) {
-				t.Errorf("header at %d missing %q: %q", tc.width, want, header)
-			}
+		c := model.ledgerLayout(tc.width, model.rows())
+		if (c.project > 0) != tc.project || (c.git > 0) != tc.git || (c.pr > 0) != tc.pr || (c.title > 0) != tc.title || c.inlineProject != tc.inline || c.branch == 0 {
+			t.Errorf("layout at %d = %+v", tc.width, c)
 		}
-		for _, unwanted := range tc.absent {
-			if strings.Contains(header, unwanted) {
-				t.Errorf("header at %d kept %q: %q", tc.width, unwanted, header)
-			}
-		}
-		if columns.where == 0 || columns.tail < tc.width/3 {
-			t.Errorf("columns at %d = %#v", tc.width, columns)
-		}
-		for index, agent := range model.agents {
-			row := ansi.Strip(model.tableRow(agent, index, tc.width, columns))
-			if got := ansi.StringWidth(row); got != tc.width {
-				t.Errorf("row width at %d = %d: %q", tc.width, got, row)
-			}
-			// The window index survives every width.
-			if want := ":" + agent.muxWindowIndex; !strings.Contains(row, want) {
-				t.Errorf("row at %d lost the window %q: %q", tc.width, want, row)
+		for index, row := range model.rows() {
+			line := ansi.Strip(model.ledgerRow(row, index, true, true, tc.width, c)[0])
+			if got := ansi.StringWidth(line); got != tc.width {
+				t.Errorf("row width at %d = %d: %q", tc.width, got, line)
 			}
 		}
 	}
 
-	row := ansi.Strip(model.tableRow(inRepo, 1, 140, model.columns(140, model.rows())))
-	if title, project := strings.Index(row, "a long first prompt"), strings.Index(row, "labs"); title < 0 || project < 0 || project > title || !strings.HasSuffix(strings.TrimRight(row, " "), "room than a narrow table has") || !strings.Contains(row, "feat/x") || !strings.Contains(row, "#7") {
+	// Rows go project, branch, title, Git, PR, age.
+	row := ansi.Strip(treeLine(model, inRepo, 0, 140))
+	if project, branch, title, pr := strings.Index(row, "labs"), strings.Index(row, "feat/x"), strings.Index(row, "a long first prompt"), strings.Index(row, "#7"); project < 0 || branch < project || title < branch || pr < title {
 		t.Fatalf("wide agent row = %q", row)
 	}
 	if got := fitCell("change-management-app", 12); got != "change-man…" {
 		t.Fatalf("cut project = %q", got)
 	}
-	// A cut title says so.
-	if row := ansi.Strip(model.tableRow(inRepo, 1, 60, model.columns(60, model.rows()))); !strings.Contains(row, "…") {
-		t.Fatalf("narrow agent row hides the cut: %q", row)
+	// A cut title says so, and a narrow row names the project inline.
+	if row := ansi.Strip(treeLine(model, inRepo, 0, 60)); !strings.Contains(row, "…") || !strings.Contains(row, "labs · ") {
+		t.Fatalf("narrow agent row = %q", row)
+	}
+	// A long branch keeps its distinct end.
+	if got := headEllipsis("feature/very-long-branch-name", 12); got != "…branch-name" {
+		t.Fatalf("cut branch = %q", got)
 	}
 }
 
@@ -1759,63 +1819,13 @@ func TestSessionsTabSkipsWorktreeRefreshes(t *testing.T) {
 		t.Fatalf("Sessions queued %d refreshes, worktrees in flight %t", len(commands), model.worktreesInFlight)
 	}
 	model.agentsInFlight, model.sessionsInFlight = false, false
-	for _, tab := range []int{tabAgents, tabWorktrees} {
-		model.tab, model.worktreesInFlight = tab, false
-		model.queueRefreshes()
-		if !model.worktreesInFlight {
-			t.Fatalf("tab %d did not refresh worktrees", tab)
-		}
+	model.tab, model.worktreesInFlight = tabThreads, false
+	if model.queueRefreshes(); model.worktreesInFlight {
+		t.Fatal("History refreshed worktrees")
 	}
-}
-
-func TestConfiguredColumnsSetOrderAndVisibility(t *testing.T) {
-	t.Setenv("HOME", "/home/tester")
-	agent := item{kind: "session", target: "%1", cwd: "/src/labs", title: "fix the flaky test", status: "done", muxSessionID: "$1", muxSessionName: "labs", muxWindowIndex: "4"}
-	model := newDashboard("/repo")
-	model.agents = []item{agent}
-	model.agentGit[agent.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN"}
-	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", gitLoaded: true, prNumber: 9, prState: "OPEN"}}
-
-	render := func(tab int, order []string, width int) (string, string) {
-		t.Helper()
-		model.tab, model.columnOrder[tab] = tab, order
-		columns := model.columns(width, model.rows())
-		header := ansi.Strip(model.tableHeader(width, columns))
-		row := ansi.Strip(model.tableRow(model.rows()[0], 0, width, columns))
-		if got := ansi.StringWidth(row); got != width {
-			t.Fatalf("%v row width = %d, want %d: %q", order, got, width, row)
-		}
-		return strings.TrimRight(header, " "), strings.TrimRight(row, " ")
-	}
-
-	// Columns follow the configured order; the title still fills the row.
-	header, row := render(tabAgents, []string{"title", "where", "status"}, 100)
-	if !regexp.MustCompile(`^  Title +Where +Status$`).MatchString(header) || !strings.HasPrefix(row, "> fix the flaky test") || !strings.Contains(row, "labs:4") {
-		t.Fatalf("custom agent columns:\n%q\n%q", header, row)
-	}
-	for _, hidden := range []string{"Project", "Branch", "Git", "PR", "Time", "#"} {
-		if strings.Contains(header, hidden) {
-			t.Errorf("hidden column %q rendered: %q", hidden, header)
-		}
-	}
-	// Without the filling column, the free room stays at the end of the row.
-	if header, row = render(tabAgents, []string{"number", "project", "status"}, 100); !regexp.MustCompile(`^  # Project +Status$`).MatchString(header) || strings.Contains(row, "flaky") {
-		t.Fatalf("agent columns without title:\n%q\n%q", header, row)
-	}
-	// Hidden columns take no room: on a narrow row the defaults drop Branch, but
-	// without the number and PR columns it fits.
-	if header, _ = render(tabAgents, defaultColumns[tabAgents], 52); strings.Contains(header, "Branch") {
-		t.Fatalf("default columns kept Branch: %q", header)
-	}
-	if header, _ = render(tabAgents, []string{"project", "branch", "where", "status", "title"}, 52); !strings.Contains(header, "Branch") {
-		t.Fatalf("hidden columns still took room: %q", header)
-	}
-
-	if header, row = render(tabWorktrees, []string{"worktree", "pr", "agent"}, 100); !regexp.MustCompile(`^  Worktree +PR +Agent$`).MatchString(header) || !strings.Contains(row, "#9") {
-		t.Fatalf("custom worktree columns:\n%q\n%q", header, row)
-	}
-	if header, _ = render(tabWorktrees, defaultColumns[tabWorktrees], 100); !regexp.MustCompile(`^  # Project +Worktree +Git +PR +Mux +Age +Agent$`).MatchString(header) {
-		t.Fatalf("default worktree columns: %q", header)
+	model.tab, model.worktreesInFlight = tabTree, false
+	if model.queueRefreshes(); !model.worktreesInFlight || !model.threadsInFlight {
+		t.Fatal("Tree did not refresh worktrees and past sessions")
 	}
 }
 
@@ -1856,49 +1866,26 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 	for _, agent := range model.agents {
 		model.agentGit[agent.cwd] = item{gitLoaded: true, branch: "main"}
 	}
-	// With nothing to report, Git and PR take no room, and no cell holds a dash.
-	columns := model.columns(120, model.rows())
-	header := ansi.Strip(model.tableHeader(120, columns))
-	if strings.Contains(header, "Git") || strings.Contains(header, "PR") || strings.Contains(header, "Time") {
-		t.Fatalf("empty columns shown: %q", header)
+	// Tree order: api (working), docs (unseen), old (idle), web (asking).
+	indexOf := func(target string) int {
+		return slices.IndexFunc(model.rows(), func(row item) bool { return row.target == target })
 	}
-	row := ansi.Strip(model.tableRow(working, 0, 120, columns))
-	if strings.Contains(row, " - ") || !strings.Contains(row, " :1 ") || !strings.Contains(row, "main") {
+	// With nothing to report, the Git and PR cells stay blank: no cell holds a dash.
+	row := ansi.Strip(treeLine(model, working, indexOf("%1"), 120))
+	if strings.Contains(row, " - ") || !strings.Contains(row, "main") || !strings.Contains(row, "23s") || ansi.StringWidth(row) != 120 {
 		t.Fatalf("working row = %q", row)
 	}
-	// A session with another name than the project is named in full.
-	if row = ansi.Strip(model.tableRow(asking, 1, 120, columns)); !strings.Contains(row, "scratch:3") {
+	if row = ansi.Strip(treeLine(model, asking, indexOf("%2"), 120)); !strings.Contains(row, "which role?") || !strings.Contains(row, "2m") {
 		t.Fatalf("asking row = %q", row)
 	}
-	// One agent with a PR brings the column back; the others stay blank.
+	// One agent with Git and PR state shows it; the others stay blank.
 	model.agentGit[idle.cwd] = item{gitLoaded: true, branch: "feat/x", prNumber: 7, prState: "OPEN", dirty: true, added: 2}
-	columns = model.columns(120, model.rows())
-	if header = ansi.Strip(model.tableHeader(120, columns)); !strings.Contains(header, "Git") || !strings.Contains(header, "PR") {
-		t.Fatalf("columns with content hidden: %q", header)
-	}
-	if row = ansi.Strip(model.tableRow(working, 0, 120, columns)); strings.Contains(row, " - ") || ansi.StringWidth(row) != 120 {
+	if row = ansi.Strip(treeLine(model, working, indexOf("%1"), 120)); strings.Contains(row, " - ") || strings.Contains(row, "#7") || ansi.StringWidth(row) != 120 {
 		t.Fatalf("blank cells = %q", row)
 	}
-	if row = ansi.Strip(model.tableRow(idle, 3, 120, columns)); !strings.Contains(row, "#7") || !strings.Contains(row, "+2") {
+	if row = ansi.Strip(treeLine(model, idle, indexOf("%4"), 120)); !strings.Contains(row, "#7") || !strings.Contains(row, "+2") || !strings.Contains(row, "feat/x") {
 		t.Fatalf("idle row lost its Git or PR state: %q", row)
 	}
-
-	// Without the Project column, Where names the session in full: two agents
-	// in sessions named after their projects must not both read ":1".
-	for _, width := range []int{120, 40} {
-		model.columnOrder[tabAgents] = defaultColumns[tabAgents]
-		if width == 120 {
-			model.columnOrder[tabAgents] = []string{"where", "status", "title"}
-		}
-		columns = model.columns(width, model.rows())
-		if header = ansi.Strip(model.tableHeader(width, columns)); strings.Contains(header, "Project") {
-			t.Fatalf("Project still shown at %d: %q", width, header)
-		}
-		if row = ansi.Strip(model.tableRow(working, 0, width, columns)); !strings.Contains(row, "api:1") {
-			t.Fatalf("row at %d without Project = %q", width, row)
-		}
-	}
-	model.columnOrder[tabAgents] = defaultColumns[tabAgents]
 
 	// A working agent with no report for over an hour shows as stuck, without a
 	// spinner; reduced motion and plain mode still mark a working agent.
@@ -1914,7 +1901,7 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 	t.Setenv("JUMPMUX_REDUCED_MOTION", "")
 	// Measuring a width draws no spinner, so the clock stays on its slow rate.
 	spinnerDrawn.Store(false)
-	model.columns(120, model.rows())
+	model.ledgerLayout(120, model.rows())
 	if spinnerDrawn.Load() {
 		t.Fatal("measuring columns drew a spinner")
 	}
@@ -1922,58 +1909,58 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 	// An idle row is dim, except the selected row and the agent you are in.
 	previousProfile := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(0) // termenv.TrueColor, so styles emit escape codes
-	columns = model.columns(120, model.rows())
-	dimTitle, brightTitle := paint(mutedStyle, cell(fitCell(idle.title, columns.tail), columns.tail)), paint(textStyle, cell(fitCell(idle.title, columns.tail), columns.tail))
-	if dimTitle == brightTitle {
+	// The branch names the row: it is dim on an idle row, except on the
+	// selected row and the agent you are in.
+	c := model.ledgerLayout(120, model.rows())
+	dimBranch, brightBranch := paint(mutedStyle, cell("feat/x", c.branch)), paint(textStyle, cell("feat/x", c.branch))
+	if dimBranch == brightBranch {
 		t.Fatal("muted and normal text render the same; the test cannot tell them apart")
 	}
+	idleIndex := indexOf("%4")
 	model.index = 0
-	if row := model.tableRow(idle, 3, 120, columns); !strings.Contains(row, dimTitle) {
+	if row := model.ledgerRow(idle, idleIndex, true, true, 120, c)[0]; !strings.Contains(row, dimBranch) {
 		t.Fatalf("idle row is not dim: %q", row)
 	}
 	current := idle
 	current.current = true
-	if row := model.tableRow(current, 3, 120, columns); !strings.Contains(row, brightTitle) {
+	if row := model.ledgerRow(current, idleIndex, true, true, 120, c)[0]; !strings.Contains(row, brightBranch) {
 		t.Fatalf("current idle row is dim: %q", row)
 	}
-	model.index = 3
-	if row := model.tableRow(idle, 3, 120, columns); !strings.Contains(row, paint(withBackground(textStyle, &selectedColor), cell(fitCell(idle.title, columns.tail), columns.tail))) {
+	model.index = idleIndex
+	if row := model.ledgerRow(idle, idleIndex, true, true, 120, c)[0]; strings.Contains(row, dimBranch) || !strings.Contains(row, "feat/x") {
 		t.Fatalf("selected idle row is dim: %q", row)
 	}
 	model.index = 0
 	lipgloss.SetColorProfile(previousProfile)
 
-	// The header, preview bar, and footer say each thing once.
+	// The header, preview title, and status bar say each thing once.
 	model.preview = previewData{target: working.target, title: "Preview: api", lines: []string{"output"}}
 	view := ansi.Strip(model.View())
-	for _, want := range []string{"[Agents 4]", "┌─ ▶ api · main ", "↵ Open", "/ Filter", "? Help"} {
+	for _, want := range []string{" jumpmux  Tree  Sessions  History", "── api › main ", "↵ jump", "␣ actions", "? keys"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view missing %q:\n%s", want, view)
 		}
 	}
-	if !strings.Contains(view, "q Quit") {
-		t.Fatalf("footer shows no way out:\n%s", view)
-	}
-	for _, unwanted := range []string{"Preview:", "t Theme", "Space Actions", "Tab Worktrees", "Scope"} {
+	for _, unwanted := range []string{"Preview:", "t Theme", "Tab Worktrees", "Scope", "[Agents", "this session"} {
 		if strings.Contains(view, unwanted) {
 			t.Fatalf("view kept %q:\n%s", unwanted, view)
 		}
 	}
 	model.scope = scopeSession
-	if view = ansi.Strip(model.View()); !strings.Contains(view, "· Session]") || !strings.Contains(view, "Scope (Session)") {
-		t.Fatalf("narrowed scope not shown:\n%s", view)
+	if header := ansi.Strip(model.renderHeader(model.width)); !strings.Contains(header, "this session") {
+		t.Fatalf("narrowed scope not shown: %q", header)
 	}
 }
 
 func TestEmptyStatesSayHowToFixThem(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab, model.agentsLoaded, model.agents = 100, 20, tabAgents, true, nil
+	model.width, model.height, model.tab, model.agentsLoaded, model.worktreesLoaded, model.agents = 100, 20, tabTree, true, true, nil
 	model.extensionMissing = true
 	if view := ansi.Strip(model.View()); !strings.Contains(view, "Run jumpmux setup, then start Pi in tmux.") {
 		t.Fatalf("missing extension view:\n%s", view)
 	}
 	model.extensionMissing = false
-	if view := ansi.Strip(model.View()); strings.Contains(view, "jumpmux setup") || !strings.Contains(view, "Start Pi in tmux.") {
+	if view := ansi.Strip(model.View()); strings.Contains(view, "jumpmux setup") || !strings.Contains(view, "Press c to start an agent") {
 		t.Fatalf("installed extension view:\n%s", view)
 	}
 	// The too-small message keeps the current size readable at 40 columns.

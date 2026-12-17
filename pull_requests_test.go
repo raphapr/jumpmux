@@ -304,7 +304,9 @@ func TestAgentPRStatusOutsideLaunchRepo(t *testing.T) {
 		}
 	}
 	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(`#!/bin/sh
+echo "$*" >> "`+calls+`"
 printf '%s\n' '[{"number":23,"state":"OPEN","isDraft":true,"headRefName":"feature","isCrossRepository":false,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}]'
 `), 0o755); err != nil {
 		t.Fatal(err)
@@ -314,15 +316,26 @@ printf '%s\n' '[{"number":23,"state":"OPEN","isDraft":true,"headRefName":"featur
 	pullRequestMemory.values = nil
 	pullRequestMemory.Unlock()
 
-	details := agentGitDetails([]item{{cwd: repo}})
+	// Git alone never asks GitHub, so its cells never wait for it.
+	if details := agentGitDetails([]item{{cwd: repo}}, false); len(details) != 1 || !details[0].gitLoaded || details[0].prLoaded || details[0].prNumber != 0 {
+		t.Fatalf("Git-only agent details = %#v", details)
+	}
+	if _, err := os.Stat(calls); err == nil {
+		t.Fatal("a Git-only refresh ran gh")
+	}
+	details := agentGitDetails([]item{{cwd: repo}}, true)
 	if len(details) != 1 || details[0].prNumber != 23 || details[0].prCheck != checkFailure {
 		t.Fatalf("cross-repository agent PR details = %#v", details)
+	}
+	// An agent asks only for its own branch's pull requests.
+	if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "--head feature") || !strings.Contains(string(data), "--limit 20") {
+		t.Fatalf("gh calls = %q, %v", data, err)
 	}
 }
 
 func TestAgentGitStatusStopsLoadingWithoutCurrentRepoWorktree(t *testing.T) {
 	nonGit := t.TempDir()
-	details := agentGitDetails([]item{{cwd: nonGit}, {cwd: nonGit}})
+	details := agentGitDetails([]item{{cwd: nonGit}, {cwd: nonGit}}, true)
 	if len(details) != 1 || !details[0].gitLoaded {
 		t.Fatalf("non-Git agent details = %#v", details)
 	}

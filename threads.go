@@ -37,12 +37,17 @@ type threadRecord struct {
 	Prompt   string    `json:"prompt,omitempty"`
 	Reply    string    `json:"reply,omitempty"`
 	Model    string    `json:"model,omitempty"`
+	Provider string    `json:"provider,omitempty"`
 	Messages int       `json:"messages,omitempty"`
-	Full     bool      `json:"full,omitempty"`
+	// Tokens is the context size the last reply reported: what the next turn starts from.
+	Tokens int  `json:"tokens,omitempty"`
+	Full   bool `json:"full,omitempty"`
 	// Offset is how far the full read got, so a file that grew is read from there.
 	Offset int64 `json:"offset,omitempty"`
-	// search is the lowercase text a query is matched against.
-	search string
+	// search is the lowercase text a query is matched against, and searchTitle
+	// the lowercase title, which ranks a session first when it holds every word.
+	// project is the folder's project name, worked out once for every frame.
+	search, searchTitle, project string
 }
 
 var threadIndex struct {
@@ -172,12 +177,22 @@ func listThreads() (threads []item, indexing bool, err error) {
 	return threads, indexing, nil
 }
 
+// threadProject is a History row's project name, as indexed when it is known.
+func threadProject(thread item) string {
+	if thread.thread.project != "" && thread.thread.Cwd == thread.cwd {
+		return thread.thread.project
+	}
+	return agentProject(thread)
+}
+
 func threadItem(path string, record threadRecord) item {
 	title := record.Name
 	if title == "" {
 		title = record.Prompt
 	}
 	record.search = strings.ToLower(record.Name + "\n" + record.Prompt + "\n" + record.Reply + "\n" + record.Cwd + "\n" + record.ID)
+	record.searchTitle = strings.ToLower(title)
+	record.project = agentProject(item{cwd: record.Cwd})
 	return item{kind: "thread", target: path, cwd: record.Cwd, title: title, updated: record.Modified, agentSessionID: record.ID, thread: record}
 }
 
@@ -217,6 +232,7 @@ type threadEntry struct {
 	ParentSession string    `json:"parentSession"`
 	Name          string    `json:"name"`
 	ModelID       string    `json:"modelId"`
+	Provider      string    `json:"provider"`
 	Message       struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -323,6 +339,9 @@ func (r *threadRecord) apply(line []byte) {
 		}
 	case bytes.Contains(head, threadAssistantRole):
 		r.Messages++
+		if tokens := lineTotalTokens(line); tokens > 0 {
+			r.Tokens = tokens
+		}
 		// A reply with only thinking or tool calls is not where the work stopped.
 		if !bytes.Contains(line, threadTextPart) {
 			return
@@ -340,7 +359,7 @@ func (r *threadRecord) apply(line []byte) {
 	case entry.Type == "session_info":
 		r.Name = strings.TrimSpace(entry.Name)
 	case entry.Type == "model_change":
-		r.Model = entry.ModelID
+		r.Model, r.Provider = entry.ModelID, entry.Provider
 	case entry.Type == "message" && entry.Message.Role == "user" && r.Prompt == "":
 		r.Prompt = promptTitle(entry.text())
 	case entry.Type == "message" && entry.Message.Role == "assistant":
@@ -348,6 +367,30 @@ func (r *threadRecord) apply(line []byte) {
 			r.Reply = ansi.Truncate(reply, threadReplyLimit, "…")
 		}
 	}
+}
+
+var threadUsage, threadTotalTokens = []byte(`"usage":`), []byte(`"totalTokens":`)
+
+// lineTotalTokens reads usage.totalTokens from a reply without decoding its
+// content, which may be megabytes of tool calls. Pi writes usage after the
+// content, so the last usage object is the reply's own, not a tool argument.
+func lineTotalTokens(line []byte) int {
+	usage := bytes.LastIndex(line, threadUsage)
+	if usage < 0 {
+		return 0
+	}
+	index := bytes.Index(line[usage:], threadTotalTokens)
+	if index < 0 {
+		return 0
+	}
+	tokens := 0
+	for _, digit := range bytes.TrimLeft(line[usage+index+len(threadTotalTokens):], " \t") {
+		if digit < '0' || digit > '9' || tokens > 1<<40 {
+			break
+		}
+		tokens = tokens*10 + int(digit-'0')
+	}
+	return tokens
 }
 
 // attachLiveThreads marks the threads a live agent has open, so opening one
@@ -516,4 +559,57 @@ func runThreadCommand(args []string) error {
 		return openThread(thread, args[0] == "fork")
 	}
 	return usage
+}
+
+var modelWindows struct {
+	sync.Once
+	byModel map[string]int // "provider/id" and "id"
+}
+
+// modelWindow is a model's context window from Pi's model catalog, or 0 when
+// the catalog or the model is unknown. The catalog is read once per run.
+func modelWindow(provider, id string) int {
+	modelWindows.Do(func() {
+		modelWindows.byModel = map[string]int{}
+		dir := os.Getenv("PI_CODING_AGENT_DIR")
+		if !filepath.IsAbs(dir) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return
+			}
+			dir = filepath.Join(home, ".pi", "agent")
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "models-store.json"))
+		if err != nil {
+			return
+		}
+		var store map[string]struct {
+			Models []struct {
+				ID            string `json:"id"`
+				ContextWindow int    `json:"contextWindow"`
+			} `json:"models"`
+		}
+		if json.Unmarshal(data, &store) != nil {
+			return
+		}
+		// An id listed by providers with different windows has no id-only
+		// answer; -1 marks it, so the result never depends on map order.
+		for name, entry := range store {
+			for _, model := range entry.Models {
+				if model.ContextWindow <= 0 {
+					continue
+				}
+				modelWindows.byModel[name+"/"+model.ID] = model.ContextWindow
+				if known, ok := modelWindows.byModel[model.ID]; !ok {
+					modelWindows.byModel[model.ID] = model.ContextWindow
+				} else if known != model.ContextWindow {
+					modelWindows.byModel[model.ID] = -1
+				}
+			}
+		}
+	})
+	if window := modelWindows.byModel[provider+"/"+id]; window > 0 {
+		return window
+	}
+	return max(0, modelWindows.byModel[id])
 }

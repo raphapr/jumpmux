@@ -6,7 +6,6 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -14,71 +13,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
-
-func (m dashboardModel) View() string {
-	width, height := max(1, m.width), max(1, m.height)
-	if width < 40 || height < 10 {
-		// Short enough that the current size still shows in 40 columns.
-		message := fmt.Sprintf("Need 40×10, have %d×%d", width, height)
-		lines := []string{ansi.Truncate(message, width, "…")}
-		for len(lines) < height {
-			lines = append(lines, "")
-		}
-		for index := range lines {
-			lines[index] = padANSI(lines[index], width)
-		}
-		return paintDashboardBackground(strings.Join(lines, "\n"))
-	}
-	if m.help {
-		return paintDashboardBackground(m.renderHelp(width))
-	}
-	if m.diff {
-		return paintDashboardBackground(m.renderDiff(width))
-	}
-	parts := []string{m.renderHeader(width)}
-	if m.confirmationNeedsFullHeight() {
-		parts = append(parts, m.renderPreview(width))
-	} else if m.actionSidebar() {
-		sidebarWidth := m.actionSidebarWidth()
-		parts = append(parts, lipgloss.JoinHorizontal(lipgloss.Top, m.renderTable(width-sidebarWidth), m.renderActionMenu(sidebarWidth, m.contentHeight()+1)))
-	} else if m.wideLayout() {
-		leftWidth := m.wideTableWidth()
-		parts = append(parts, lipgloss.JoinHorizontal(lipgloss.Top, m.renderTable(leftWidth), m.renderPreview(width-leftWidth)))
-	} else {
-		parts = append(parts, m.renderTable(width))
-		if m.previewShown() {
-			parts = append(parts, m.renderPreview(width))
-		}
-	}
-	if !m.actionSidebar() {
-		parts = append(parts, m.renderFooter(width))
-	}
-	return paintDashboardBackground(strings.Join(parts, "\n"))
-}
-
-func (m dashboardModel) renderHeader(width int) string {
-	labels := m.tabLabels()
-	parts := make([]string, tabCount)
-	for tab, label := range labels {
-		parts[tab] = tabView(label, m.tab == tab)
-	}
-	header := "  " + strings.Join(parts, borderStyle.Render(" │ "))
-	mode, state := m.modeLabel(), m.refreshState()
-	if mode != "" {
-		status := infoStyle.Render(mode)
-		if state != "" {
-			fullStatus := status + mutedStyle.Render(" · "+state)
-			if ansi.StringWidth(header+"  "+fullStatus) <= width {
-				status = fullStatus
-			}
-		}
-		header = ansi.Truncate(header, max(0, width-ansi.StringWidth(status)-2), "")
-		header += strings.Repeat(" ", max(2, width-ansi.StringWidth(header)-ansi.StringWidth(status))) + status
-	} else if state != "" && ansi.StringWidth(header+"  "+state) <= width {
-		header += strings.Repeat(" ", max(2, width-ansi.StringWidth(header)-ansi.StringWidth(state))) + mutedStyle.Render(state)
-	}
-	return padANSI(header, width) + "\n" + borderStyle.Render(strings.Repeat("─", width))
-}
 
 func (m dashboardModel) refreshState() string {
 	if m.refreshPaused() {
@@ -96,18 +30,21 @@ func (m dashboardModel) refreshState() string {
 	if m.remoteSearch() && m.remote.err != nil {
 		return "repos unavailable"
 	}
-	inFlight := [...]bool{m.agentsInFlight, m.worktreesInFlight, m.sessionsInFlight, m.threadsInFlight}[m.tab]
-	loaded := [...]bool{m.agentsLoaded, m.worktreesLoaded, m.sessionsLoaded, m.threadsLoaded}[m.tab]
+	inFlight := [tabCount]bool{m.agentsInFlight, m.sessionsInFlight, m.threadsInFlight}[m.tab]
+	loaded := [tabCount]bool{m.agentsLoaded, m.sessionsLoaded, m.threadsLoaded}[m.tab]
 	if inFlight && !loaded {
 		return "refreshing"
 	}
-	viewErr := [...]error{m.agentErr, m.worktreeErr, m.sessionsErr, m.threadsErr}[m.tab]
+	viewErr := [tabCount]error{cmp.Or(m.agentErr, m.worktreeErr), m.sessionsErr, m.threadsErr}[m.tab]
 	updated := m.lastRefresh[m.tab]
+	if m.tab == tabTree {
+		updated = m.agentsRefreshed
+	}
 	if viewErr != nil {
 		return "stale"
 	}
 	if updated.IsZero() {
-		if (m.tab == tabAgents || m.tab == tabWorktrees) && len(m.gitCache) > 0 {
+		if m.tab == tabTree && len(m.gitCache) > 0 {
 			return "cached"
 		}
 		return "waiting"
@@ -116,187 +53,6 @@ func (m dashboardModel) refreshState() string {
 		return "stale"
 	}
 	return ""
-}
-
-func (m dashboardModel) modeLabel() string {
-	switch {
-	case m.themePicker:
-		return "THEME"
-	case m.actionMenu:
-		return "ACTIONS"
-	case m.action == actionRunning || m.action == actionAgentNaming:
-		return "WORKING"
-	case m.action != actionNone:
-		return "CONFIRM"
-	case m.filter:
-		return "SEARCH"
-	case m.previewFocused:
-		return "PREVIEW"
-	default:
-		return ""
-	}
-}
-
-func (m dashboardModel) tabLabels() [tabCount]string {
-	liveSessions, localSessions := 0, 0
-	for _, session := range m.sessions {
-		if session.muxSessionID != "" {
-			liveSessions++
-		}
-		if session.sessionSource != "remote" {
-			localSessions++
-		}
-	}
-	labels := [tabCount]string{
-		fmt.Sprintf("Agents %d", len(m.agents)),
-		fmt.Sprintf("Worktrees %d", len(m.worktrees)),
-		fmt.Sprintf("Sessions %d/%d", liveSessions, localSessions),
-		fmt.Sprintf("History %d", len(m.threadRows())),
-	}
-	if !m.threadsLoaded {
-		labels[tabThreads] = "History"
-	}
-	switch m.tab {
-	case tabAgents:
-		labels[tabAgents] = fmt.Sprintf("[Agents %d]", len(m.agents))
-		if m.scope == scopeSession {
-			labels[tabAgents] = fmt.Sprintf("[Agents %d · %s]", len(m.agents), m.scope.displayLabel())
-		}
-	case tabThreads:
-		// The footer names the filter and scope; the label adds only what is not the default.
-		label := fmt.Sprintf("History %d", len(m.threadRows()))
-		if m.threadFilter != threadFilterClosed {
-			label += " · " + m.threadFilter.label()
-		}
-		if m.threadProject {
-			label += " · " + m.threadScopeLabel()
-		}
-		labels[tabThreads] = "[" + label + "]"
-	case tabSessions:
-		labels[tabSessions] = fmt.Sprintf("[Sessions %d/%d · %s]", liveSessions, localSessions, m.sessionFilter.label())
-	default:
-		labels[m.tab] = "[" + labels[m.tab] + "]"
-		// Only the wider scope is labeled; one repository is the usual view.
-		if m.worktreeScopeAll {
-			labels[m.tab] = fmt.Sprintf("[Worktrees %d · All]", len(m.worktrees))
-		}
-	}
-	if 2+ansi.StringWidth(strings.Join(labels[:], " │ ")) > m.width {
-		labels[tabAgents] = fmt.Sprintf("Agents %d", len(m.agents))
-		if m.tab == tabAgents {
-			labels[tabAgents] = "[" + labels[tabAgents] + "]"
-		}
-		if m.tab == tabWorktrees {
-			labels[tabWorktrees] = fmt.Sprintf("[Worktrees %d]", len(m.worktrees))
-		}
-	}
-	if 2+ansi.StringWidth(strings.Join(labels[:], " │ ")) > m.width {
-		labels[tabThreads] = "H"
-		if m.tab == tabThreads {
-			labels = [tabCount]string{fmt.Sprintf("A %d", len(m.agents)), fmt.Sprintf("W %d", len(m.worktrees)), "S", fmt.Sprintf("[H %d %s]", len(m.threadRows()), m.threadFilter.label())}
-		}
-	}
-	if m.tab == tabSessions && 2+ansi.StringWidth(strings.Join(labels[:], " │ ")) > m.width {
-		labels[tabAgents] = fmt.Sprintf("A %d", len(m.agents))
-		labels[tabWorktrees] = fmt.Sprintf("W %d", len(m.worktrees))
-		labels[tabSessions] = fmt.Sprintf("[S %d/%d %s]", liveSessions, localSessions, m.sessionFilter.label())
-	}
-	return labels
-}
-
-func (m dashboardModel) tabHitboxes() [tabCount][2]int {
-	labels := m.tabLabels()
-	var hitboxes [tabCount][2]int
-	start := 2
-	for tab, label := range labels {
-		end := start + ansi.StringWidth(label)
-		hitboxes[tab] = [2]int{start, end}
-		start = end + ansi.StringWidth(" │ ")
-	}
-	return hitboxes
-}
-
-func tabView(name string, active bool) string {
-	if active {
-		return headerStyle.Render(name)
-	}
-	return mutedStyle.Render(name)
-}
-
-func (m dashboardModel) renderTable(width int) string {
-	rows := m.rows()
-	height := m.tableHeight()
-	start := m.visibleRowStart()
-	columns := m.columns(width, rows)
-
-	lines := []string{m.tableHeader(width, columns)}
-	for index := start; index < len(rows) && len(lines) < height; index++ {
-		lines = append(lines, m.tableRow(rows[index], index, width, columns))
-	}
-	if len(rows) == 0 && len(lines) < height {
-		label := "live agents"
-		loaded := m.agentsLoaded
-		switch m.tab {
-		case tabWorktrees:
-			label, loaded = "worktrees", m.worktreesLoaded
-		case tabSessions:
-			label, loaded = "sessions", m.sessionsLoaded
-		case tabThreads:
-			label, loaded = "past sessions", m.threadsLoaded
-		}
-		message := "No " + label + "."
-		if !loaded {
-			message = "Loading " + label + "…"
-		} else if m.tab == tabWorktrees && m.worktreeErr != nil && strings.Contains(strings.ToLower(m.worktreeErr.Error()), "not a git repository") {
-			message = "Not a Git repo. Run jumpmux in one."
-			if !m.worktreeScopeAll {
-				message += " s shows all repos."
-			}
-		} else if m.tab == tabThreads && m.query != "" {
-			message = "No past sessions match “" + safeText(m.query) + "”. Esc clears search."
-			switch {
-			case m.threadFilter == threadFilterClosed && !m.threadProject:
-				message = "No closed sessions match “" + safeText(m.query) + "”. Ctrl+f includes live ones."
-			case m.threadFilter != threadFilterAll || m.threadProject:
-				message = "No " + strings.ToLower(m.threadFilter.label()) + " sessions match in " + strings.ToLower(m.threadScopeLabel()) + ". Ctrl+f and Ctrl+a widen."
-			}
-		} else if m.tab == tabThreads && (m.threadFilter != threadFilterAll || m.threadProject) {
-			message = "No " + strings.ToLower(m.threadFilter.label()) + " sessions in " + strings.ToLower(m.threadScopeLabel()) + ". Ctrl+f changes the filter, Ctrl+a the scope."
-		} else if m.tab == tabThreads {
-			message = "No Pi sessions found."
-		} else if m.query != "" {
-			if m.tab == tabSessions {
-				message = "No sessions match “" + safeText(m.query) + "”. Esc clears search."
-			} else {
-				message = "No matches for /" + safeText(m.query) + ". Esc clears search."
-			}
-		} else if m.tab == tabSessions && m.sessionFilter != sessionFilterAll {
-			message = "No " + strings.ToLower(m.sessionFilter.label()) + " sessions. Ctrl+f changes filter."
-		} else if m.tab == tabAgents && m.scope == scopeSession {
-			message = "No agents in this tmux session. Press s to show all."
-		} else {
-			switch m.tab {
-			case tabSessions:
-				message += " Add [sessions.entries] or start tmux."
-			case tabWorktrees:
-				message += " Press a to add one."
-			default:
-				if m.extensionMissing {
-					message += " Run jumpmux setup, then start Pi in tmux."
-				} else {
-					message += " Start Pi in tmux."
-				}
-			}
-		}
-		lines = append(lines, mutedStyle.Render("  "+message))
-	}
-	if note := m.remoteNote(); note != "" && len(lines) < height {
-		lines = append(lines, padANSI(mutedStyle.Render(ansi.Truncate("  "+note, width, "…")), width))
-	}
-	for len(lines) < height {
-		lines = append(lines, strings.Repeat(" ", width))
-	}
-	return strings.Join(lines, "\n")
 }
 
 // remoteSearch reports whether the Sessions search would list uncloned
@@ -316,366 +72,6 @@ func (m dashboardModel) remoteNote() string {
 		return "GitHub repositories unavailable: " + dashboardErrorText(m.remote.err)
 	}
 	return ""
-}
-
-type tableColumns struct {
-	number, project, worktree, where, git, pr, status, elapsed, tail int
-	name, path, agents, windows, last                                int
-}
-
-func (m dashboardModel) columns(width int, rows []item) tableColumns {
-	if m.tab == tabThreads {
-		// Title, Project, Updated. State shows only when live sessions can be
-		// listed; among closed ones it would be a column of dashes.
-		c := tableColumns{number: 9, elapsed: 9, project: 8}
-		if m.threadFilter != threadFilterClosed {
-			c.status = 6
-		}
-		for _, thread := range rows {
-			c.project = max(c.project, ansi.StringWidth(agentProject(thread))+2)
-		}
-		c.project = min(c.project, 24)
-		if width < 70 {
-			c.number = 0
-		}
-		if width < 56 {
-			c.project = 0
-		}
-		c.tail = max(1, width-2-c.number-c.status-c.project-c.elapsed)
-		return c
-	}
-	if m.tab == tabSessions {
-		name, windows, last := 9, 5, 11
-		for _, item := range rows {
-			name = min(28, max(name, ansi.StringWidth(item.title)+8))
-		}
-		agents := 0
-		if width >= 80 && len(m.allAgents) > 0 {
-			agents = 12
-		}
-		return tableColumns{name: name, path: max(1, width-2-name-agents-windows-last), agents: agents, windows: windows, last: last}
-	}
-	if m.tab == tabAgents {
-		return m.agentColumns(width, rows)
-	}
-	project, worktree, git, pr := 8, 9, 5, 4
-	for _, item := range rows {
-		gitItem := m.gitItem(item)
-		gitText, prStatus := gitStatusText(gitItem, m.now), prText(gitItem, m.now)
-		project = max(project, ansi.StringWidth(projectName(item.cwd))+2)
-		worktree = max(worktree, ansi.StringWidth(m.displayWorktree(item))+1)
-		git = max(git, ansi.StringWidth(gitText)+1)
-		pr = max(pr, ansi.StringWidth(prStatus))
-	}
-	project = min(project, 22)
-	worktree = min(worktree, 26)
-	git = min(git, 30)
-	pr = min(pr, 20) + 1
-	minimumFullWidth := 4 + 22 + pr + 4 + 5 + 8
-	if width < max(60, minimumFullWidth) {
-		worktree = min(worktree, 12)
-		git = min(git, 12)
-		return m.hideColumns(tableColumns{number: 2, worktree: worktree, git: git, status: 4, tail: max(1, width-4-worktree-git-4)})
-	}
-	reserve := 4 + pr + 4 + 5 + 8
-	budget := max(22, width-reserve)
-	for project+worktree+git > budget {
-		switch {
-		case project >= worktree && project >= git && project > 8:
-			project--
-		case worktree >= git && worktree > 9:
-			worktree--
-		case git > 5:
-			git--
-		}
-	}
-	fixed := 4 + project + worktree + git + pr + 4 + 5
-	return m.hideColumns(tableColumns{number: 2, project: project, worktree: worktree, git: git, pr: pr, status: 4, elapsed: 5, tail: max(1, width-fixed)})
-}
-
-// columnWidth points at the width of a configurable column of the current tab.
-func (c *tableColumns) columnWidth(name string) *int {
-	switch name {
-	case "number":
-		return &c.number
-	case "project":
-		return &c.project
-	case "branch", "worktree":
-		return &c.worktree
-	case "git":
-		return &c.git
-	case "pr":
-		return &c.pr
-	case "where":
-		return &c.where
-	case "status", "mux":
-		return &c.status
-	case "age":
-		return &c.elapsed
-	}
-	return &c.tail
-}
-
-// hideColumns gives the width of columns left out of the configuration to the
-// filling column, Title or Agent; without it, the room stays at the row's end.
-func (m dashboardModel) hideColumns(c tableColumns) tableColumns {
-	fill := defaultColumns[m.tab][len(defaultColumns[m.tab])-1]
-	freed := 0
-	for _, name := range defaultColumns[m.tab] {
-		if name != fill && !slices.Contains(m.columnOrder[m.tab], name) {
-			width := c.columnWidth(name)
-			freed, *width = freed+*width, 0
-		}
-	}
-	c.tail += freed
-	if !slices.Contains(m.columnOrder[m.tab], fill) {
-		c.tail = 0
-	}
-	return c
-}
-
-// agentColumns keeps the title at a third of the row: name columns shrink
-// first, then whole columns go, least identifying first. Where always stays.
-func (m dashboardModel) agentColumns(width int, rows []item) tableColumns {
-	minTitle := max(20, width/3)
-	c := tableColumns{number: 2, project: 8, worktree: 7, where: 6, status: 7}
-	fullWhere := c.where
-	for _, item := range rows {
-		gitItem := m.gitItem(item)
-		c.project = max(c.project, ansi.StringWidth(agentProject(item))+2)
-		c.worktree = max(c.worktree, ansi.StringWidth(agentBranch(gitItem))+2)
-		c.where = max(c.where, ansi.StringWidth(m.agentWhere(item, true))+2)
-		fullWhere = max(fullWhere, ansi.StringWidth(m.agentWhere(item, false))+2)
-		c.status = max(c.status, agentStatusWidth(item, m.now)+2)
-		// Git and PR take room only while some agent has something to show there.
-		if text := agentGitText(gitItem, m.now); text != "" {
-			c.git = max(c.git, 4, ansi.StringWidth(text)+2)
-		}
-		if text := agentPRText(gitItem, m.now); text != "" {
-			c.pr = max(c.pr, 3, ansi.StringWidth(text)+2)
-		}
-	}
-	c.project, c.worktree, c.where, fullWhere = min(c.project, 26), min(c.worktree, 26), min(c.where, 18), min(fullWhere, 18)
-	c.git, c.pr, c.status = min(c.git, 30), min(c.pr, 21), min(c.status, 10)
-	// Hidden columns take no room, so nothing visible is dropped for them.
-	for _, name := range defaultColumns[tabAgents] {
-		if !slices.Contains(m.columnOrder[tabAgents], name) {
-			*c.columnWidth(name) = 0
-		}
-	}
-	if !slices.Contains(m.columnOrder[tabAgents], "title") {
-		minTitle = 0
-	}
-	natural := c
-	for level, dropped := range []*int{nil, &natural.git, &natural.pr, &natural.worktree, &natural.project} {
-		if dropped != nil {
-			*dropped = 0
-		}
-		// Without the Project column, Where names the session in full.
-		if natural.project == 0 {
-			natural.where = fullWhere
-		}
-		c = natural
-		// Git goes before the names are cut short; after that they may shrink further.
-		floor := 10
-		if level == 0 {
-			floor = 16
-		}
-		title := func() int {
-			return width - 2 - c.number - c.status - c.project - c.worktree - c.where - c.git - c.pr
-		}
-	shrink:
-		for title() < minTitle {
-			switch {
-			case c.git > 14:
-				c.git--
-			case c.worktree > floor && c.worktree >= c.project:
-				c.worktree--
-			case c.project > floor:
-				c.project--
-			case c.where > 8:
-				c.where--
-			default:
-				break shrink
-			}
-		}
-		c.tail = max(1, title())
-		if c.tail >= minTitle {
-			break
-		}
-	}
-	if minTitle == 0 {
-		c.tail = 0
-	}
-	return c
-}
-
-func (m dashboardModel) tableHeader(width int, c tableColumns) string {
-	cells := []string{}
-	if m.tab == tabThreads {
-		cells = append(cells, cell("ID", c.number), cell("State", c.status), cell("Title", c.tail), cell("Project", c.project), cell("Updated", c.elapsed))
-		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
-	}
-	if m.tab == tabSessions {
-		cells = append(cells, cell("Session", c.name), cell("Path", c.path))
-		if c.agents > 0 {
-			cells = append(cells, cell("Agent", c.agents))
-		}
-		cells = append(cells, cell("Win", c.windows), cell("Last", c.last))
-		return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
-	}
-	for _, name := range m.columnOrder[m.tab] {
-		if size := *c.columnWidth(name); size > 0 {
-			cells = append(cells, cell(columnHeaders[name], size))
-		}
-	}
-	return headerStyle.Render("  " + ansi.Truncate(strings.Join(cells, ""), width-2, ""))
-}
-
-func (m dashboardModel) tableRow(item item, index, width int, c tableColumns) string {
-	var background *lipgloss.AdaptiveColor
-	if index == m.index {
-		background = &selectedColor
-	}
-	worktreeStyle := textStyle
-	marker := "  "
-	if index == m.index {
-		marker = "> "
-	} else if item.current {
-		marker = "▌ "
-	}
-	prefix := renderCell(textStyle, marker, 2, background)
-
-	line := prefix
-	if m.tab == tabThreads {
-		state := threadState(item)
-		stateStyle := mutedStyle
-		if item.pane != "" {
-			stateStyle = statusStyle(item, m.now)
-		}
-		title, titleStyle := item.title, textStyle
-		if title == "" {
-			title, titleStyle = "(no prompt yet)", mutedStyle
-		}
-		// The short ID is what jumpmux history open and pi --session take.
-		if c.number > 0 {
-			line += renderCell(mutedStyle, threadShortID(item), c.number, background)
-		}
-		if c.status > 0 {
-			line += renderCell(stateStyle, state, c.status, background)
-		}
-		line += renderCell(titleStyle, fitCell(title, c.tail), c.tail, background)
-		line += renderCell(mutedStyle, fitCell(agentProject(item), c.project), c.project, background)
-		line += renderCell(mutedStyle, threadAge(item.updated), c.elapsed, background)
-		return padANSIBackground(line, width, background)
-	}
-	if m.tab == tabSessions {
-		icon, style := sessionIcon(item)
-		windows, last := "-", "-"
-		if item.muxSessionID != "" {
-			windows = strconv.Itoa(item.tmuxWindows)
-		}
-		if !item.lastAttached.IsZero() {
-			last = relativeAge(item.lastAttached)
-		}
-		name, path := icon+" "+item.title, compactHome(item.cwd)
-		if item.sessionSource == "remote" {
-			path = "remote, not cloned"
-		}
-		line += renderCell(style, name, c.name, background) + renderCell(textStyle, path, c.path, background)
-		if c.agents > 0 {
-			line += sessionAgentsCell(m.sessionAgents(item), c.agents, m.now, background)
-		}
-		line += renderCell(mutedStyle, windows, c.windows, background) + renderCell(mutedStyle, last, c.last, background)
-		return padANSIBackground(line, width, background)
-	}
-	gitItem := m.gitItem(item)
-	jumpKey := ""
-	if number := m.jumpNumber(item, index); number > 0 {
-		jumpKey = strconv.Itoa(number)
-	}
-	// An idle agent's row is dim, so the ones that work or need you stand out.
-	// The agent you are in and the selected row stay readable: one is where you
-	// are, the other is what you are looking at.
-	idle := m.tab == tabAgents && agentIdle(item) && !item.current && index != m.index
-	agentStyle := textStyle
-	if idle {
-		agentStyle = mutedStyle
-	}
-	for _, name := range m.columnOrder[m.tab] {
-		size := *c.columnWidth(name)
-		if size == 0 {
-			continue
-		}
-		switch name {
-		case "number":
-			line += renderCell(keycapStyle, jumpKey, size, background)
-		case "git":
-			if m.tab != tabAgents {
-				line += gitStatusCell(gitItem, size, m.now, background)
-			} else if agentGitText(gitItem, m.now) == "" {
-				line += renderCell(mutedStyle, "", size, background)
-			} else {
-				line += compactGitStatusCell(gitItem, size, m.now, background)
-			}
-		case "pr":
-			if m.tab != tabAgents {
-				line += prCell(gitItem, size, m.now, background)
-			} else if agentPRText(gitItem, m.now) == "" {
-				line += renderCell(mutedStyle, "", size, background)
-			} else {
-				line += compactPRCell(gitItem, size, m.now, background)
-			}
-		case "project":
-			if m.tab == tabAgents {
-				line += renderCell(agentStyle, fitCell(agentProject(item), size), size, background)
-			} else {
-				line += renderCell(worktreeStyle, projectName(item.cwd), size, background)
-			}
-		case "branch":
-			branch, style := agentBranch(gitItem), agentStyle
-			// The default branch is the usual case; a feature branch is what stands out.
-			switch branch {
-			case "-":
-				branch = ""
-			case "main", "master":
-				style = mutedStyle
-			}
-			line += renderCell(style, fitCell(branch, size), size, background)
-		case "where":
-			style := infoStyle
-			if idle {
-				style = mutedStyle
-			}
-			line += dashCell(style, fitWhere(m.agentWhere(item, c.project > 0), size-1), size, background)
-		case "status":
-			style := statusStyle(item, m.now)
-			if idle {
-				style = mutedStyle
-			}
-			line += renderCell(style, agentStatusText(item, m.now), size, background)
-		case "title":
-			line += renderCell(agentStyle, fitCell(item.title, size), size, background)
-		case "worktree":
-			line += renderCell(worktreeStyle, m.displayWorktree(item), size, background)
-		case "mux":
-			line += muxCell(item, size, background)
-		case "age":
-			age := "-"
-			if !item.updated.IsZero() {
-				age = relativeAge(item.updated)
-			}
-			line += renderCell(mutedStyle, age, size, background)
-		case "agent":
-			line += agentSummaryCell(item, size, m.now, background, m.agentsLoaded, m.agentErr)
-		}
-	}
-	return padANSIBackground(line, width, background)
-}
-
-var columnHeaders = map[string]string{
-	"number": "#", "project": "Project", "branch": "Branch", "worktree": "Worktree", "git": "Git", "pr": "PR",
-	"where": "Where", "status": "Status", "title": "Title", "mux": "Mux", "age": "Age", "agent": "Agent",
 }
 
 // sessionAgents lists the agents running in a live tmux session, in attention order.
@@ -760,14 +156,6 @@ func fitWhere(where string, width int) string {
 	return ansi.Truncate(where[:index], max(1, width-ansi.StringWidth(tail)), "…") + tail
 }
 
-// dashCell mutes the "-" placeholder.
-func dashCell(style lipgloss.Style, value string, width int, background *lipgloss.AdaptiveColor) string {
-	if value == "-" {
-		style = mutedStyle
-	}
-	return renderCell(style, value, width, background)
-}
-
 func (m dashboardModel) displayWorktree(item item) string {
 	if item.kind == "worktree" {
 		return item.branch
@@ -808,307 +196,6 @@ func (m dashboardModel) matchingWorktree(session item) (item, bool) {
 // prompting reports whether the preview panel shows a prompt instead of a preview.
 func (m dashboardModel) prompting() bool {
 	return m.confirming() || m.action == actionAddWorktree
-}
-
-// confirmationNeedsFullHeight takes the table's rows when the full prompt does
-// not fit the preview panel; renderPreview falls back to the compact prompt
-// only when even the full height is too short.
-func (m dashboardModel) confirmationNeedsFullHeight() bool {
-	return m.prompting() && m.previewHeight() < len(m.promptLines(false))+2
-}
-
-func (m dashboardModel) renderPreview(width int) string {
-	height := m.previewHeight()
-	if m.confirmationNeedsFullHeight() {
-		height = m.contentHeight()
-	}
-	if m.themePicker {
-		return m.renderThemePicker(width, height)
-	}
-	if m.actionMenu {
-		return m.renderActionMenu(width, height)
-	}
-	if m.prompting() {
-		title := "Remove worktree"
-		switch m.action {
-		case actionAddWorktree:
-			title = "Add worktree"
-		case actionRemoveSession:
-			title = "Remove session"
-		case actionCloneRepository:
-			title = "Clone repository"
-		case actionRemoveAgent:
-			title = "Remove agent"
-		case actionCleanupWorktree:
-			title = "Clean up stale record"
-		case actionRebaseWorktree:
-			title = "Rebase worktree"
-		case actionMergeWorktree:
-			title = "Merge worktree"
-		case actionRemoveMerged:
-			title = "Remove merged worktrees"
-		}
-		lines := m.promptLines(false)
-		if len(lines) > height-2 {
-			lines = m.promptLines(true)
-		}
-		if width >= 60 {
-			padded := make([]string, len(lines))
-			for index, line := range lines {
-				if line != "" {
-					padded[index] = " " + line
-				}
-			}
-			lines = padded
-		}
-		return renderPanel(title, lines, width, height, 0, 0, false, true)
-	}
-	selected, hasSelection := m.selected()
-	if !hasSelection {
-		loaded := m.agentsLoaded
-		switch m.tab {
-		case tabWorktrees:
-			loaded = m.worktreesLoaded
-		case tabSessions:
-			loaded = m.sessionsLoaded
-		}
-		message := "No selection."
-		if !loaded {
-			message = "Loading…"
-		}
-		return renderPanel("Preview", []string{message}, width, height, 0, 0, false, true)
-	}
-	if m.loading || m.preview.target == "" || m.preview.target != selected.target {
-		return renderPanel(m.previewTitle(selected, m.previewLabel(selected, "Preview: "+m.displayWorktree(selected))), []string{"Loading…"}, width, height, 0, 0, false, true)
-	}
-	title := m.previewTitle(selected, m.previewLabel(selected, m.preview.title))
-	lines := m.preview.lines
-	if selected.kind == "thread" {
-		// The row already shows the title, so the panel names where it ran.
-		title = safeText(agentProject(selected))
-		if branch := agentBranch(m.gitItem(selected)); branch != "-" {
-			title += " · " + branch
-		}
-		if selected.pane != "" {
-			title += " · live"
-		}
-		lines = threadPreviewLines(selected, width-4)
-	}
-	if selected.kind == "session" {
-		lines = append([]string(nil), lines...)
-		index := 0
-		if location := paneLocation(selected); location != "" && len(lines) > index && lines[index] == "Pane "+location {
-			lines[index] = mutedStyle.Render("Pane ") + textStyle.Render(location)
-			index++
-		}
-		git := m.gitItem(selected)
-		if failed := failedChecksPreview(git.prFailedChecks); git.prCheck == checkFailure && failed != "" && len(lines) > index && lines[index] == failed {
-			lines[index] = failedChecksPreviewStyled(git.prFailedChecks)
-		}
-	}
-	if m.tab != tabWorktrees || m.preview.rightTitle == "" || width < 60 {
-		return renderPanel(title, lines, width, height, m.previewOffset, m.xOffset, false, true)
-	}
-	leftWidth := min(40, width/2)
-	left := renderPanel(title, lines, leftWidth, height, m.previewOffset, m.xOffset, false, m.panelFocus == panelLeft)
-	right := renderPanel(m.preview.rightTitle, styleGitLog(m.preview.rightLines), width-leftWidth, height, m.rightOffset, m.xOffset, false, m.panelFocus == panelRight)
-	return lipgloss.JoinHorizontal(lipgloss.Top, left, right)
-}
-
-// previewLabel names an agent's preview as its row does: project, with ~ for
-// home, then the Git branch when there is one.
-func (m dashboardModel) previewLabel(selected item, label string) string {
-	if selected.kind != "session" {
-		return label
-	}
-	label = safeText(agentProject(selected))
-	if branch := agentBranch(m.gitItem(selected)); branch != "-" {
-		label += " · " + branch
-	}
-	return label
-}
-
-func (m dashboardModel) previewTitle(selected item, title string) string {
-	identity := selected.title
-	if identity == "" {
-		identity = m.displayWorktree(selected)
-	}
-	state := "cached"
-	switch selected.kind {
-	case "thread":
-		state = "closed"
-		if selected.pane != "" {
-			state = "live"
-		}
-		if selected.thread.Model != "" {
-			state += " · " + safeText(selected.thread.Model)
-		}
-	case "tmux-session":
-		if selected.muxSessionID != "" {
-			state = "live"
-		} else if selected.sessionSource == "config" {
-			state = "configured"
-		} else if selected.sessionSource == "remote" {
-			state = "remote"
-		} else {
-			state = "discovered"
-		}
-	case "worktree":
-		if selected.gitLoaded {
-			state = "clean"
-			if selected.dirty {
-				state = "dirty"
-			}
-		}
-	}
-	feedback := m.previewFollowLabel()
-	// An agent's row already shows its title and state, so the panel names only
-	// the project and branch.
-	if selected.kind == "session" {
-		if feedback != "" {
-			return title + " · " + feedback
-		}
-		return title
-	}
-	if feedback != "" {
-		return title + " · " + safeText(identity) + " · " + state + " · " + feedback
-	}
-	return title + " · " + safeText(identity) + " · " + state
-}
-
-func (m dashboardModel) renderActionMenu(width, height int) string {
-	lines, _, offset := m.actionMenuLines(width, height)
-	if !m.actionSidebar() {
-		return renderPanel("Actions", lines, width, height, offset, 0, false, true)
-	}
-	title := [...]string{"AGENT ACTIONS", "WORKTREE ACTIONS", "SESSION ACTIONS", "HISTORY ACTIONS"}[m.tab]
-	return renderActionSidebar(title, lines, width, height, offset)
-}
-
-// actionMenuLines builds the menu body, the line of each entry, and the scroll
-// offset that keeps the selected entry visible.
-func (m dashboardModel) actionMenuLines(width, height int) ([]string, []int, int) {
-	lines, entryLines := m.actionMenuBody(width)
-	selectedLine := 0
-	if len(entryLines) > 0 {
-		selectedLine = entryLines[m.actionMenuIndex%len(entryLines)]
-	}
-	return lines, entryLines, max(0, selectedLine-max(1, height-2)+1)
-}
-
-// actionMenuEntryAt maps a click to the menu entry drawn at that cell.
-func (m dashboardModel) actionMenuEntryAt(x, y int) (int, bool) {
-	left, top, width, height := 0, 2+m.tableHeight(), m.width, max(3, m.previewHeight())
-	if m.actionSidebar() {
-		width = m.actionSidebarWidth()
-		left, top, height = m.width-width, 2, max(6, m.contentHeight()+1)
-	}
-	lines, entryLines, offset := m.actionMenuLines(width, height)
-	inner := height - 2
-	offset = min(offset, max(0, len(lines)-inner))
-	row := y - top - 1
-	if x <= left || x >= left+width-1 || row < 0 || row >= inner {
-		return 0, false
-	}
-	index := slices.Index(entryLines, row+offset)
-	return index, index >= 0
-}
-
-// actionMenuBody returns the menu lines and, for each entry, the line it is on.
-func (m dashboardModel) actionMenuBody(width int) ([]string, []int) {
-	entries := m.actionMenuEntries()
-	entryLines := make([]int, 0, len(entries))
-	selected := 0
-	if len(entries) > 0 {
-		selected = m.actionMenuIndex % len(entries)
-	}
-	if !m.actionSidebar() {
-		lines := make([]string, 0, len(entries))
-		for index, entry := range entries {
-			style, marker := textStyle, "  "
-			if index == selected {
-				style, marker = selectedStyle.Inherit(textStyle), "> "
-			}
-			entryLines = append(entryLines, len(lines))
-			lines = append(lines, style.Render(marker+"["+entry.key+"] "+entry.label))
-		}
-		if len(lines) == 0 {
-			lines = []string{mutedStyle.Render("No actions available.")}
-		}
-		return lines, entryLines
-	}
-	lines := make([]string, 0, len(entries)+8)
-	selectedItem, _ := m.selected()
-	identity := selectedItem.title
-	if !m.searchFirst() {
-		identity = m.displayWorktree(selectedItem)
-	}
-	lines = append(lines, headerStyle.Render(truncate(safeText(identity), max(1, width-6))))
-	if selectedItem.cwd != "" {
-		lines = append(lines, mutedStyle.Render(truncate(safeText(compactHome(selectedItem.cwd)), max(1, width-6))))
-	}
-	lines = append(lines, "")
-	lastGroup := ""
-	for index, entry := range entries {
-		group := actionMenuGroup(entry.action)
-		if group != lastGroup {
-			if lastGroup != "" {
-				lines = append(lines, "")
-			}
-			lines = append(lines, mutedStyle.Render(strings.ToUpper(group)))
-			lastGroup = group
-		}
-		line := "  [" + entry.key + "] " + entry.label
-		entryLines = append(entryLines, len(lines))
-		if index == selected {
-			line = selectedStyle.Inherit(textStyle).Width(width - 2).Render("> [" + entry.key + "] " + entry.label)
-		} else if entry.action == menuRemove {
-			line = dangerStyle.Render(line)
-		} else {
-			line = textStyle.Render(line)
-		}
-		lines = append(lines, line)
-	}
-	if len(entries) == 0 {
-		lines = append(lines, mutedStyle.Render("No actions available."))
-	}
-	return lines, entryLines
-}
-
-func renderActionSidebar(title string, lines []string, width, height, offset int) string {
-	width, height = max(20, width), max(6, height)
-	innerWidth, innerHeight := width-2, height-2
-	offset = min(max(0, offset), max(0, len(lines)-innerHeight))
-	titleView := headerStyle.Render(" " + title + " ")
-	top := activeBorderStyle.Render("┌") + titleView + activeBorderStyle.Render(strings.Repeat("─", max(0, width-ansi.StringWidth(titleView)-2))+"┐")
-	out := []string{top}
-	for index := 0; index < innerHeight; index++ {
-		line := ""
-		if lineIndex := offset + index; lineIndex < len(lines) {
-			line = clipLine(lines[lineIndex], innerWidth, 0)
-		}
-		out = append(out, activeBorderStyle.Render("│")+padANSI(line, innerWidth)+activeBorderStyle.Render("│"))
-	}
-	hint := mutedStyle.Render(" ↑↓ Navigate · key/↵ Run · Esc ")
-	out = append(out, activeBorderStyle.Render("└")+hint+activeBorderStyle.Render(strings.Repeat("─", max(0, innerWidth-ansi.StringWidth(hint)))+"┘"))
-	return strings.Join(out, "\n")
-}
-
-func actionMenuGroup(action menuAction) string {
-	switch action {
-	case menuOpen, menuDiff, menuPR, menuPreviousSession:
-		return "Open"
-	case menuAddWorktree:
-		return "Create"
-	case menuMarkAgentSeen, menuNextAttention:
-		return "Attention"
-	case menuRebase, menuMerge, menuCleanup, menuFetch:
-		return "Manage"
-	case menuRemove, menuRemoveMerged:
-		return "Danger"
-	default:
-		return "Actions"
-	}
 }
 
 // promptOption explains a footer choice; the label matches the footer's, so
@@ -1321,230 +408,6 @@ func (m dashboardModel) removeMergedLines(compact bool) []string {
 	)
 }
 
-func (m dashboardModel) renderFooter(width int) string {
-	if m.themePicker {
-		return m.renderThemePickerFooter(width)
-	}
-	if m.actionMenu {
-		return padANSI("  "+footerCommand("j/k", "Move")+" "+footerCommand("key", "Run")+" "+footerCommand("Enter", "Run")+" "+footerCommand("Esc", "Cancel"), width)
-	}
-	switch m.action {
-	case actionAddWorktree, actionAgentPrompt, actionAgentBranch:
-		input := m.actionTextInput
-		styleTextInput(&input)
-		label, verb := "branch: ", "Create"
-		switch {
-		case m.action == actionAgentPrompt:
-			label, verb = "prompt: ", "Name"
-		case m.action == actionAgentBranch && m.agentNameFallback:
-			label = "naming failed, branch: "
-		}
-		if m.action == actionAddWorktree && m.branchRefs != nil && m.branchRefs.plan(strings.TrimSpace(m.actionTextInput.Value())).source == branchCheckedOut {
-			verb = "Open"
-		}
-		prefix := "  " + textStyle.Render(label)
-		create := footerCommand("Enter", verb)
-		if width < 60 {
-			create = footerCommand("↵", verb)
-		}
-		suffix := "  " + create + " " + footerCommand("Esc", "Cancel")
-		input.Width = max(0, width-ansi.StringWidth(prefix)-ansi.StringWidth(suffix)-1)
-		input.SetCursor(input.Position())
-		return padANSI(prefix+input.View()+suffix, width)
-	case actionRunning:
-		return padANSI("  "+infoStyle.Render("Working…"), width)
-	case actionAgentNaming:
-		return padANSI("  "+infoStyle.Render("Naming branch…")+"  "+footerCommand("Esc", "Cancel"), width)
-	case actionCloning:
-		if m.cloneStopping {
-			return padANSI("  "+infoStyle.Render("Stopping the clone…"), width)
-		}
-		elapsed := m.now.Sub(m.cloneStarted).Truncate(time.Second)
-		clock := fmt.Sprintf(" %d:%02d", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
-		keys := "  " + footerCommand("Esc", "Cancel")
-		room := width - 2 - ansi.StringWidth("Cloning …"+clock+keys)
-		name := ansi.Truncate(safeText(m.actionTarget.title), max(1, room), "…")
-		return padANSI("  "+infoStyle.Render("Cloning "+name+"…"+clock)+keys, width)
-	}
-	if m.action == actionRemoveMerged {
-		keys, question := footerCommand("Esc", "Cancel"), ""
-		if ready := len(m.mergedReady()); ready > 0 {
-			keys = footerCommand("Enter", "Remove") + " " + footerCommand("D", "+Branch") + " " + keys
-			question = warningStyle.Render(fmt.Sprintf("Remove %d merged?", ready)) + "  "
-		}
-		if ansi.StringWidth(question+keys)+2 > width {
-			question = ""
-		}
-		return padANSI("  "+question+keys, width)
-	}
-	if m.confirming() {
-		name, verb, key := m.displayWorktree(m.actionTarget), "Remove", "Enter"
-		if m.action == actionRemoveSession || m.action == actionRemoveAgent || m.action == actionCloneRepository {
-			name = m.actionTarget.title
-		}
-		switch m.action {
-		case actionCloneRepository:
-			verb = "Clone"
-		case actionCleanupWorktree:
-			name, verb = "stale record", "Clean up"
-		case actionRebaseWorktree:
-			verb = "Rebase"
-		case actionMergeWorktree:
-			verb = "Merge"
-		}
-		keys := footerCommand(key, verb) + " "
-		if m.action == actionRemoveWorktree {
-			keys = ""
-			_, clean := m.removeMode("enter")
-			switch {
-			case clean:
-				keys = footerCommand(key, verb) + " "
-			case m.removeChanges != nil && len(m.removePanes) == 0:
-				keys = footerCommand("s", "Stash") + " " + footerCommand("F", "Discard") + " "
-			}
-		}
-		keys += footerCommand("Esc", "Cancel")
-		// The footer is the only place the keys appear, so they win over the
-		// question when the line is short; the panel already names the target.
-		question := warningStyle.Render(verb+" "+safeText(name)+"?") + "  "
-		if ansi.StringWidth(question+keys)+2 > width {
-			question = ""
-		}
-		return padANSI("  "+question+keys, width)
-	}
-
-	viewErr := m.agentErr
-	switch m.tab {
-	case tabWorktrees:
-		viewErr = m.worktreeErr
-	case tabSessions:
-		viewErr = m.sessionsErr
-	case tabThreads:
-		viewErr = m.threadsErr
-	}
-	if m.err != nil {
-		viewErr = m.err
-	}
-	if viewErr != nil {
-		return m.renderFooterError(width, viewErr)
-	}
-	if m.notice != "" && m.now.Before(m.noticeUntil) {
-		return padANSI("  "+successStyle.Render(dashboardIcon("󰄬", "OK")+" "+safeText(m.notice)), width)
-	}
-	if m.filter {
-		input := m.filterInputs[m.tab]
-		styleTextInput(&input)
-		if m.searchFirst() {
-			separator := borderStyle.Render(" │ ")
-			base := []string{footerCommand("Esc", "Clear"), footerCommand("^c", "Quit")}
-			optional := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb())}
-			// The query needs its room first; key hints fill what is left.
-			room := 2
-			if m.tab == tabThreads {
-				room = max(12, ansi.StringWidth(input.Value())+3)
-				optional = []string{footerCommand("↵", m.openVerb()), footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel())}
-			} else if selected, ok := m.selected(); ok && selected.muxSessionID != "" {
-				optional = append(optional, footerCommand("^r", "Remove"))
-			}
-			controls := []string{}
-			for _, candidate := range optional {
-				next := append(append([]string{}, controls...), candidate)
-				suffix := "  " + strings.Join(append(next, base...), separator)
-				if 2+ansi.StringWidth(input.Prompt)+room+ansi.StringWidth(suffix) <= width {
-					controls = next
-				}
-			}
-			controls = append(controls, base...)
-			suffix := "  " + strings.Join(controls, separator)
-			input.Width = max(1, width-ansi.StringWidth(suffix)-ansi.StringWidth(input.Prompt)-3)
-			input.SetCursor(input.Position())
-			return padANSI("  "+input.View()+suffix, width)
-		}
-		input.Width = max(1, width-30)
-		input.SetCursor(input.Position())
-		return padANSI("  "+input.View()+"  "+footerCommand("Enter", "Accept")+" "+footerCommand("Esc", "Clear"), width)
-	}
-	filterLabel := "Filter"
-	if m.query != "" {
-		filterLabel = "Filter:" + truncate(safeText(m.query), 12)
-	}
-	nextTab := [...]string{"Worktrees", "Sessions", "History", "Agents"}[m.tab]
-	if m.tab == tabThreads {
-		candidates := []string{footerCommand("↵", m.openVerb()), footerCommand("^o", "Fork"), footerCommand("^f", m.threadFilter.label()), footerCommand("^a", m.threadScopeLabel())}
-		if m.query == "" {
-			candidates = append(candidates, footerCommand("type", "Search"))
-		} else {
-			candidates = append(candidates, footerCommand("^g", map[bool]string{true: "Newest", false: "Best match"}[m.threadSortRecent]), footerCommand("Esc", "Clear"))
-		}
-		return m.prioritizedFooterWithBase(width, candidates, []string{footerCommand("?", "Help"), footerCommand("^c", "Quit")})
-	}
-	if m.tab == tabSessions {
-		sortLabel := "Grouped"
-		if m.sessionSortRecent {
-			sortLabel = "Recent"
-		}
-		candidates := []string{footerCommand("^j/k/n/p", "Move"), footerCommand("↵", m.openVerb()), footerCommand("^f", m.sessionFilter.label()), footerCommand("^g", sortLabel)}
-		if m.query == "" {
-			candidates = append(candidates, footerCommand("type", "Search"))
-		} else {
-			candidates = append(candidates, footerCommand("Esc", "Clear"))
-		}
-		for _, entry := range m.actionMenuEntries() {
-			key := entry.key
-			if entry.action == menuRemove {
-				key = "^r"
-			}
-			candidates = append(candidates, footerCommand(key, entry.footer))
-		}
-		candidates = append(candidates, footerCommand("Tab", "Next"), footerCommand("Space", "Actions"))
-		return m.prioritizedFooterWithBase(width, candidates, []string{footerCommand("?", "Help"), footerCommand("^c", "Quit")})
-	}
-	if m.tab == tabAgents {
-		// A few hints for what you do to an agent; Help lists the rest.
-		candidates := []string{footerCommand("↵", "Open")}
-		for _, entry := range m.actionMenuEntries() {
-			// ↵ already shows Open; f stays in Help. Next and Seen show only when they apply.
-			if entry.action != menuOpen && entry.action != menuFetch {
-				candidates = append(candidates, footerCommand(entry.key, entry.footer))
-			}
-		}
-		if m.scope == scopeSession {
-			candidates = append(candidates, footerToggle("s", "Scope ("+m.scope.displayLabel()+")", true))
-		}
-		candidates = append(candidates, footerCommand("/", filterLabel))
-		return m.prioritizedFooter(width, candidates)
-	}
-	candidates := []string{footerCommand("↵", "Open")}
-	for _, entry := range m.actionMenuEntries() {
-		// ↵ already shows Open; o and f stay in Help and the action menu.
-		if entry.action != menuOpen && entry.action != menuFetch {
-			candidates = append(candidates, footerCommand(entry.key, entry.footer))
-		}
-	}
-	if m.tab == tabWorktrees {
-		candidates = append(candidates, footerToggle("s", "Scope ("+map[bool]string{true: "All", false: "Repo"}[m.worktreeScopeAll]+")", m.worktreeScopeAll))
-	}
-	candidates = append(candidates, footerCommand("/", filterLabel), footerCommand("Tab", nextTab), footerCommand("t", "Theme"), footerCommand("Space", "Actions"))
-	return m.prioritizedFooter(width, candidates)
-}
-
-func (m dashboardModel) prioritizedFooter(width int, candidates []string) string {
-	return m.prioritizedFooterWithBase(width, candidates, []string{footerCommand("?", "Help"), footerCommand("q", "Quit")})
-}
-
-func (m dashboardModel) prioritizedFooterWithBase(width int, candidates, base []string) string {
-	parts := []string{}
-	separator := borderStyle.Render(" │ ")
-	for _, candidate := range candidates {
-		withCandidate := append(append([]string{}, parts...), candidate)
-		if ansi.StringWidth("  "+strings.Join(append(withCandidate, base...), separator)) > width {
-			continue
-		}
-		parts = withCandidate
-	}
-	return padANSI("  "+strings.Join(append(parts, base...), separator), width)
-}
-
 // threadPreviewLines says how a session started, where it stopped, and where
 // it ran, in a few lines.
 func threadPreviewLines(thread item, width int) []string {
@@ -1629,22 +492,6 @@ func (m dashboardModel) openVerb() string {
 	return "Open"
 }
 
-func (m dashboardModel) renderFooterError(width int, err error) string {
-	helpQuit := []string{footerCommand("?", "Help"), footerCommand("q", "Quit")}
-	if m.searchFirst() {
-		helpQuit = []string{footerCommand("^c", "Quit")}
-	}
-	// Esc clears action errors only; refresh errors stay until a refresh succeeds.
-	if m.err != nil {
-		helpQuit = append([]string{footerCommand("Esc", "Dismiss")}, helpQuit...)
-	}
-	separator := borderStyle.Render(" │ ")
-	available := max(1, width-2-ansi.StringWidth(strings.Join(helpQuit, separator))-ansi.StringWidth(separator))
-	prefix := dashboardIcon("󰅙", "!") + " "
-	message := dangerStyle.Render(ansi.Truncate(prefix+dashboardErrorText(err), available, "…"))
-	return padANSI("  "+strings.Join(append([]string{message}, helpQuit...), separator), width)
-}
-
 func dashboardErrorText(err error) string {
 	text := safeText(err.Error())
 	if text == "" {
@@ -1659,13 +506,6 @@ func dashboardErrorText(err error) string {
 	return string(runes)
 }
 
-func dashboardIcon(nerd, plain string) string {
-	if !nerdFontEnabled || os.Getenv("JUMPMUX_PLAIN") != "" {
-		return plain
-	}
-	return nerd
-}
-
 func sessionIcon(session item) (string, lipgloss.Style) {
 	switch {
 	case session.muxSessionID != "":
@@ -1677,17 +517,6 @@ func sessionIcon(session item) (string, lipgloss.Style) {
 	default:
 		return dashboardIcon("", "R"), mutedStyle
 	}
-}
-
-func footerCommand(key, label string) string {
-	return paint(mutedStyle, key) + " " + paint(headerStyle, label)
-}
-
-func footerToggle(key, label string, active bool) string {
-	if active {
-		return mutedStyle.Render(key) + " " + infoStyle.Render(label)
-	}
-	return footerCommand(key, label)
 }
 
 func (m dashboardModel) themePickerLines() ([]string, int) {
@@ -1707,38 +536,15 @@ func (m dashboardModel) themePickerLines() ([]string, int) {
 	return lines, selectedLine
 }
 
-func (m dashboardModel) renderThemePicker(width, height int) string {
-	lines, _ := m.themePickerLines()
-	themes := m.themeOptions()
-	title := "Theme"
-	if len(themes) > 0 {
-		title = fmt.Sprintf("Theme: %s (%d/%d)", m.scheme.slug(), m.themePickerIndex+1, len(themes))
-	}
-	return renderPanel(title, lines, width, height, m.themePickerOffset, 0, false, true)
-}
-
-func (m dashboardModel) renderThemePickerFooter(width int) string {
-	input := m.themePickerInput
-	styleTextInput(&input)
-	apply := footerCommand("Enter", "Apply")
-	if width < 60 {
-		apply = footerCommand("↵", "Apply")
-	}
-	suffix := "  " + apply + " " + footerCommand("Esc", "Cancel")
-	input.Width = max(0, width-3-ansi.StringWidth(input.Prompt)-ansi.StringWidth(suffix))
-	input.SetCursor(input.Position())
-	return padANSI("  "+input.View()+suffix, width)
-}
-
 func (m dashboardModel) renderHelp(width int) string {
 	lines := m.helpLines()
 	start := m.helpOffset + 1
 	end := min(len(lines), m.helpOffset+m.helpHeight())
 	title := "Help · Keys"
-	commands := []string{footerCommand("? / Esc", "Close"), footerCommand("q", "Quit")}
+	commands := []string{footerCommand("? / Esc", "close"), footerCommand("q", "quit")}
 	if len(lines) > m.helpHeight() {
 		title = fmt.Sprintf("Help · Keys (%d-%d/%d)", start, end, len(lines))
-		commands = append([]string{footerCommand("j/k", "Scroll"), footerCommand("PgUp/PgDn", "Page")}, commands...)
+		commands = append([]string{footerCommand("j/k", "scroll"), footerCommand("PgUp/PgDn", "page")}, commands...)
 	}
 	body := renderPanel(title, lines, width, m.height-1, m.helpOffset, 0, false, true)
 	return body + "\n" + m.prioritizedFooterWithBase(width, commands[:len(commands)-2], commands[len(commands)-2:])
@@ -1757,18 +563,39 @@ func (m dashboardModel) renderDiff(width int) string {
 		rightWidth = 0
 	}
 	leftWidth := width - rightWidth
+	if count := len(m.reviewComments); count == 1 {
+		title += " · 1 comment"
+	} else if count > 1 {
+		title += fmt.Sprintf(" · %d comments", count)
+	}
 	body := renderPanel(title, lines, leftWidth, height, m.diffOff, m.xOffset, true, m.panelFocus == panelLeft)
+	if m.reviewPick && m.reviewCursor < len(lines) {
+		// Redraw the chosen line as selected; the mark also shows without color.
+		offset := min(max(0, m.diffOff), max(0, len(lines)-(height-2)))
+		if rendered, row := strings.Split(body, "\n"), 1+m.reviewCursor-offset; row >= 1 && row < len(rendered)-1 {
+			text := clipLine("> "+safeLine(lines[m.reviewCursor]), leftWidth-2, m.xOffset)
+			rendered[row] = paint(activeBorderStyle, "│") + selectedStyle.Inherit(textStyle).Render(padANSI(text, leftWidth-2)) + paint(activeBorderStyle, "│")
+			body = strings.Join(rendered, "\n")
+		}
+	}
 	if rightWidth > 0 {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, renderPanel(fmt.Sprintf("Files (%d)", len(files)), files, rightWidth, height, m.rightOffset, m.xOffset, false, m.panelFocus == panelRight))
 	}
 	// b names the diff it switches to.
-	other := "Branch diff"
+	other := "branch diff"
 	if m.diffBase {
 		other = "WIP diff"
 	}
+	if footer := m.reviewFooter(width); footer != "" {
+		return body + "\n" + footer
+	}
+	send := footerCommand("c", "comment")
+	if count := len(m.reviewComments); count > 0 {
+		send += " " + footerCommand("C", fmt.Sprintf("send %d", count))
+	}
 	footer := m.prioritizedFooterWithBase(width,
-		[]string{footerCommand("b", other), footerCommand("[/]", "File"), footerCommand("j/k", "Scroll"), footerCommand("PgUp/Dn", "Page"), footerCommand("g/G", "Ends"), footerCommand("Shift+←/→", "Focus")},
-		[]string{footerCommand("q/Esc", "Close")},
+		[]string{footerCommand("b", other), send, footerCommand("[/]", "file"), footerCommand("j/k", "scroll"), footerCommand("PgUp/Dn", "page"), footerCommand("g/G", "ends"), footerCommand("Shift+←/→", "focus")},
+		[]string{footerCommand("q/Esc", "close")},
 	)
 	return body + "\n" + footer
 }
@@ -1803,3 +630,925 @@ func renderPanel(title string, lines []string, width, height, offset, xOffset in
 	out = append(out, panelBorderStyle.Render("└"+strings.Repeat("─", innerWidth)+"┘"))
 	return strings.Join(out, "\n")
 }
+
+func (m dashboardModel) View() string {
+	frameStep.Store(int64(m.frameInterval()))
+	rows := m.computeRows()
+	m.frameRows = &rows
+	width, height := max(1, m.width), max(1, m.height)
+	if width < 40 || height < 10 {
+		// Short enough that the current size still shows in 40 columns.
+		message := fmt.Sprintf("Need 40×10, have %d×%d", width, height)
+		lines := []string{ansi.Truncate(message, width, "…")}
+		for len(lines) < height {
+			lines = append(lines, "")
+		}
+		for index := range lines {
+			lines[index] = padANSI(lines[index], width)
+		}
+		return paintDashboardBackground(strings.Join(lines, "\n"))
+	}
+	if m.help {
+		return paintDashboardBackground(m.renderHelp(width))
+	}
+	if m.diff {
+		return paintDashboardBackground(m.renderDiff(width))
+	}
+	body := m.renderBody(width)
+	if m.actionMenu {
+		card, x, y := m.whichKeyCard(width, len(body))
+		body = overlay(body, card, x, y)
+	}
+	if m.action == actionPalette {
+		card, x, y := m.paletteCard(width, len(body))
+		body = overlay(body, card, x, y)
+	}
+	lines := append([]string{m.renderHeader(width)}, body...)
+	lines = append(lines, m.renderFooter(width))
+	return paintDashboardBackground(strings.Join(lines, "\n"))
+}
+
+// renderBody is the list and, when shown, the preview: beside the list from
+// 160 columns, below it otherwise.
+func (m dashboardModel) renderBody(width int) []string {
+	content := m.contentHeight()
+	listWidth, listHeight := m.listWidth(), m.tableHeight()
+	list := m.renderList(listWidth, listHeight)
+	if m.wideLayout() {
+		preview := m.renderPreviewLines(width-listWidth, content, true)
+		lines := make([]string, content)
+		for index := range lines {
+			left := strings.Repeat(" ", listWidth)
+			if index < len(list) {
+				left = padANSI(list[index], listWidth)
+			}
+			lines[index] = left + preview[index]
+		}
+		return lines
+	}
+	if previewHeight := content - listHeight; previewHeight > 0 {
+		list = append(list, m.renderPreviewLines(width, previewHeight, false)...)
+	}
+	return list
+}
+
+func (m dashboardModel) renderList(width, height int) []string {
+	if m.tab == tabTree {
+		return m.renderTree(width, height)
+	}
+	rows := m.rows()
+	// Column widths come from every row, so they are measured once per frame,
+	// and only for the tab drawn.
+	var nameWidth, projectWidth int
+	if m.tab == tabSessions {
+		nameWidth = sessionNameWidth(rows)
+	} else {
+		projectWidth = threadProjectWidth(rows, width)
+	}
+	var lines []string
+	for index := m.visibleRowStart(); index < len(rows) && len(lines) < height; index++ {
+		if m.tab == tabSessions {
+			lines = append(lines, m.sessionRow(rows[index], index, width, nameWidth))
+		} else {
+			lines = append(lines, m.threadRow(rows[index], index, width, projectWidth))
+		}
+	}
+	if len(rows) == 0 && len(lines) < height {
+		lines = append(lines, padANSI(mutedStyle.Render("  "+ansi.Truncate(m.emptyListMessage(), max(1, width-2), "…")), width))
+	}
+	if note := m.remoteNote(); note != "" && len(lines) < height {
+		lines = append(lines, padANSI(mutedStyle.Render(ansi.Truncate("  "+note, width, "…")), width))
+	}
+	for len(lines) < height {
+		lines = append(lines, strings.Repeat(" ", width))
+	}
+	return lines
+}
+
+func (m dashboardModel) emptyListMessage() string {
+	if m.tab == tabSessions {
+		switch {
+		case !m.sessionsLoaded:
+			return "Loading sessions…"
+		case m.query != "":
+			return "No sessions match “" + safeText(m.query) + "”. Esc clears search."
+		case m.sessionFilter != sessionFilterAll:
+			return "No " + strings.ToLower(m.sessionFilter.label()) + " sessions. Ctrl+f changes filter."
+		}
+		return "No sessions. Add [sessions.entries] or start tmux."
+	}
+	switch {
+	case !m.threadsLoaded:
+		return "Loading past sessions…"
+	case m.query != "" && m.threadFilter == threadFilterClosed && !m.threadProject:
+		return "No closed sessions match “" + safeText(m.query) + "”. Ctrl+f includes live ones."
+	case m.query != "" && (m.threadFilter != threadFilterAll || m.threadProject):
+		return "No " + strings.ToLower(m.threadFilter.label()) + " sessions match in " + strings.ToLower(m.threadScopeLabel()) + ". Ctrl+f and Ctrl+a widen."
+	case m.query != "":
+		return "No past sessions match “" + safeText(m.query) + "”. Esc clears search."
+	case m.threadFilter != threadFilterAll || m.threadProject:
+		return "No " + strings.ToLower(m.threadFilter.label()) + " sessions in " + strings.ToLower(m.threadScopeLabel()) + ". Ctrl+f changes the filter, Ctrl+a the scope."
+	}
+	return "No Pi sessions found."
+}
+
+// rowGutter is the cursor column every list shares.
+func rowGutter(selected bool) string {
+	if selected {
+		return " " + paint(accentStyle, cursorGlyph()) + " "
+	}
+	return "   "
+}
+
+// sessionRow is a Sessions row: source mark, name, path, the marks of its
+// agents, and when it was last attached.
+func (m dashboardModel) sessionRow(session item, index, width, nameWidth int) string {
+	selected := index == m.index
+	icon, iconStyle := sessionIcon(session)
+	nameStyle := mutedStyle
+	if session.muxSessionID != "" {
+		nameStyle = textStyle
+	}
+	if selected {
+		nameStyle = textStyle.Bold(true)
+	}
+	last := ""
+	if !session.lastAttached.IsZero() {
+		last = relativeAge(session.lastAttached)
+	}
+	marks := ""
+	if width >= 80 {
+		for _, agent := range m.sessionAgents(session) {
+			mark, style := agentGlyph(agent, m.now)
+			marks += paint(style, mark)
+		}
+	}
+	path := compactHome(session.cwd)
+	if session.sessionSource == "remote" {
+		path = "remote, not cloned"
+	}
+	pathWidth := max(1, width-3-2-nameWidth-10-6)
+	line := rowGutter(selected) + paint(iconStyle, icon) + " " + paint(nameStyle, cell(fitCell(session.title, nameWidth), nameWidth)) + paint(mutedStyle, cell(fitCell(path, pathWidth), pathWidth))
+	line = padANSI(line, width-16) + padANSI(marks, 10) + paint(mutedStyle, fmt.Sprintf("%5s", last)) + " "
+	if selected {
+		return onBackground(line, width, selectedColor)
+	}
+	return padANSI(line, width)
+}
+
+// sessionNameWidth is the Sessions name column: 26 cells, up to 28 for longer names.
+func sessionNameWidth(rows []item) int {
+	nameWidth := 26
+	for _, row := range rows {
+		nameWidth = max(nameWidth, min(28, ansi.StringWidth(row.title)+2))
+	}
+	return nameWidth
+}
+
+// threadProjectWidth is the History project column, hidden below 56 columns.
+func threadProjectWidth(rows []item, width int) int {
+	if width < 56 {
+		return 0
+	}
+	projectWidth := 8
+	for _, row := range rows {
+		projectWidth = max(projectWidth, ansi.StringWidth(threadProject(row))+2)
+	}
+	return min(projectWidth, 24)
+}
+
+// threadRow is a History row: state, title, project, short ID, and age.
+func (m dashboardModel) threadRow(thread item, index, width, projectWidth int) string {
+	selected := index == m.index
+	mark := " "
+	switch {
+	case thread.pane != "":
+		glyph, style := agentGlyph(thread, m.now)
+		mark = paint(style, glyph)
+	case thread.thread.Parent != "":
+		mark = paint(mutedStyle, map[bool]string{true: "F", false: "⑂"}[activeGlyphs() == glyphsASCII])
+	}
+	idWidth := 0
+	if width >= 70 {
+		idWidth = 10
+	}
+	age := threadAge(thread.updated)
+	titleWidth := max(1, width-5-projectWidth-idWidth-7)
+	title, titleStyle := cmp.Or(thread.title, "(no prompt yet)"), textStyle
+	if thread.title == "" {
+		titleStyle = mutedStyle
+	}
+	if selected {
+		titleStyle = titleStyle.Bold(true)
+	}
+	line := rowGutter(selected) + mark + " " + paint(titleStyle, cell(fitCell(title, titleWidth), titleWidth)) + paint(mutedStyle, cell(fitCell(threadProject(thread), projectWidth), projectWidth))
+	if idWidth > 0 {
+		line += paint(mutedStyle, cell(threadShortID(thread), idWidth))
+	}
+	line = padANSI(line, width-7) + paint(mutedStyle, fmt.Sprintf("%6s", age)) + " "
+	if selected {
+		return onBackground(line, width, selectedColor)
+	}
+	return padANSI(line, width)
+}
+
+// renderPreviewLines draws the preview area with no box: a title rule, a meta
+// line, then the content. Beside the list a hairline is its left edge.
+func (m dashboardModel) renderPreviewLines(width, height int, side bool) []string {
+	inner := width - 2
+	if side {
+		inner = width - 3
+	}
+	title, meta, lines, offset, xOffset := m.previewContent(inner)
+	label := m.previewFollowLabel()
+	var out []string
+	if side {
+		out = append(out, paint(borderStyle, "│ ")+padANSI(paint(headerStyle, ansi.Truncate(title, max(1, inner-ansi.StringWidth(label)-1), "…"))+" "+paint(warningStyle, label), inner)+" ")
+	} else {
+		head := paint(borderStyle, "── ") + paint(headerStyle, ansi.Truncate(title, max(1, width-12-ansi.StringWidth(label)), "…")) + " "
+		if label != "" {
+			head += paint(warningStyle, label) + " "
+		}
+		out = append(out, head+paint(borderStyle, strings.Repeat("─", max(0, width-ansi.StringWidth(head)))))
+	}
+	// The meta line stays on top while the content scrolls under it.
+	body := lines[min(len(lines), max(0, offset)):]
+	if meta != "" {
+		body = append([]string{meta}, body...)
+	}
+	for index := 0; len(out) < height; index++ {
+		line := ""
+		if index < len(body) {
+			line = body[index]
+			if index > 0 || meta == "" {
+				line = clipLine(line, inner, xOffset)
+			}
+		}
+		if side {
+			out = append(out, paint(borderStyle, "│ ")+padANSI(ansi.Truncate(line, inner, ""), inner)+" ")
+		} else {
+			out = append(out, "  "+padANSI(ansi.Truncate(line, inner, ""), inner))
+		}
+	}
+	return out[:height]
+}
+
+// previewContent picks what the preview area shows: a picker or prompt while
+// one is open, else the selected row.
+func (m dashboardModel) previewContent(width int) (title, meta string, lines []string, offset, xOffset int) {
+	if m.themePicker {
+		lines, _ = m.themePickerLines()
+		title = "theme"
+		if themes := m.themeOptions(); len(themes) > 0 {
+			title = fmt.Sprintf("theme · %s (%d/%d)", m.scheme.slug(), m.themePickerIndex+1, len(themes))
+		}
+		return title, "", lines, m.themePickerOffset, 0
+	}
+	if m.prompting() {
+		title = map[dashboardAction]string{
+			actionAddWorktree: "add worktree", actionRemoveSession: "kill session", actionCloneRepository: "clone repository",
+			actionRemoveAgent: "close agent", actionCleanupWorktree: "erase stale record", actionRebaseWorktree: "rebase worktree",
+			actionMergeWorktree: "merge worktree", actionRemoveMerged: "remove merged worktrees", actionRemoveWorktree: "remove worktree",
+		}[m.action]
+		return title, "", m.promptLines(m.previewHeight() < len(m.promptLines(false))+1), 0, 0
+	}
+	selected, ok := m.selected()
+	switch {
+	case !ok:
+		loaded := m.agentsLoaded && m.worktreesLoaded
+		if m.tab == tabSessions {
+			loaded = m.sessionsLoaded
+		}
+		return "preview", "", []string{map[bool]string{true: "No selection.", false: "Loading…"}[loaded]}, 0, 0
+	case selected.kind == treeGroupKind:
+		return safeText(selected.title), "", m.treePreview(selected, width), 0, 0
+	case selected.kind == "thread":
+		title = safeText(agentProject(selected))
+		if branch := agentBranch(m.gitItem(selected)); branch != "-" {
+			title += " › " + branch
+		}
+		state := "closed"
+		if selected.pane != "" {
+			state = "live"
+		}
+		if selected.thread.Model != "" {
+			state += " · " + safeText(selected.thread.Model)
+		}
+		return title, paint(mutedStyle, state), threadPreviewLines(selected, width), 0, 0
+	}
+	title = m.previewTitle(selected)
+	if m.loading || m.preview.target == "" || m.preview.target != selected.target {
+		return title, "", []string{mutedStyle.Render("Loading…")}, 0, 0
+	}
+	lines = slices.Clone(shownPreviewLines(selected, m.preview))
+	switch selected.kind {
+	case "session":
+		git := m.gitItem(selected)
+		if failed := failedChecksPreview(git.prFailedChecks); git.prCheck == checkFailure && failed != "" && len(lines) > 0 && lines[0] == failed {
+			lines[0] = failedChecksPreviewStyled(git.prFailedChecks)
+		}
+		meta = m.previewMeta(selected)
+	case "worktree":
+		meta = m.previewMeta(selected)
+	case "tmux-session":
+		state := "discovered"
+		switch {
+		case selected.muxSessionID != "":
+			state = "live"
+		case selected.sessionSource == "config":
+			state = "configured"
+		case selected.sessionSource == "remote":
+			state = "remote"
+		}
+		meta = paint(mutedStyle, state+" · "+safeText(compactHome(selected.cwd)))
+	}
+	return title, meta, lines, m.previewOffset, m.xOffset
+}
+
+// shownPreviewLines is a loaded preview as drawn, so scrolling and drawing
+// count the same lines. The meta line names an agent's pane, so the pane's
+// first line would repeat it; a worktree's recent commits follow its status.
+func shownPreviewLines(selected item, preview previewData) []string {
+	lines := preview.lines
+	switch selected.kind {
+	case "session":
+		if location := paneLocation(selected); location != "" && len(lines) > 0 && lines[0] == "Pane "+location {
+			lines = lines[1:]
+		}
+	case "worktree":
+		if len(preview.rightLines) > 0 {
+			lines = append(append(slices.Clone(lines), "", mutedStyle.Render("Recent commits")), styleGitLog(preview.rightLines)...)
+		}
+	}
+	return lines
+}
+
+// previewTitle names a row as project › branch, or a session by its name.
+func (m dashboardModel) previewTitle(selected item) string {
+	if selected.kind == "tmux-session" {
+		return safeText(selected.title)
+	}
+	title := safeText(cmp.Or(selected.group, agentProject(selected)))
+	if branch := m.rowBranch(selected); branch != "" {
+		title += " › " + safeText(branch)
+	}
+	return title
+}
+
+// whichKeyColumn is one column of a which-key card: a group and its entries.
+type whichKeyColumn struct {
+	name    string
+	entries []int
+}
+
+func (m dashboardModel) whichKeyColumns() ([]actionMenuEntry, []whichKeyColumn) {
+	entries := m.actionMenuEntries()
+	var columns []whichKeyColumn
+	for index, entry := range entries {
+		at := slices.IndexFunc(columns, func(column whichKeyColumn) bool { return column.name == entry.group })
+		if at < 0 {
+			columns = append(columns, whichKeyColumn{name: entry.group})
+			at = len(columns) - 1
+		}
+		columns[at].entries = append(columns[at].entries, index)
+	}
+	return entries, columns
+}
+
+// keyName is how a key reads in a card or the status bar.
+func keyName(key string) string {
+	switch {
+	case key == "enter":
+		return "↵"
+	case key == "space":
+		return "␣"
+	case strings.HasPrefix(key, "ctrl+"):
+		return "^" + strings.TrimPrefix(key, "ctrl+")
+	}
+	return key
+}
+
+// whichKeyLayout is where the card's columns go: per row of columns, the
+// columns it holds, with the card's size.
+func (m dashboardModel) whichKeyLayout(width int) (columnWidth, perBand, cardWidth, cardHeight int) {
+	_, columns := m.whichKeyColumns()
+	columnWidth = 19 // one cell for the chosen-entry mark
+	for _, column := range columns {
+		columnWidth = max(columnWidth, ansi.StringWidth(column.name)+2)
+	}
+	perBand = max(1, min(len(columns), (width-6)/columnWidth))
+	bands, tallest := (len(columns)+perBand-1)/perBand, 0
+	for _, column := range columns {
+		tallest = max(tallest, len(column.entries))
+	}
+	return columnWidth, perBand, perBand*columnWidth + 3, bands*(tallest+2) + 1
+}
+
+// whichKeyCard is the Space or v card: the row's actions in columns, each key
+// beside what it does. It sits at the bottom right, above the status bar.
+func (m dashboardModel) whichKeyCard(width, height int) ([]string, int, int) {
+	entries, columns := m.whichKeyColumns()
+	columnWidth, perBand, cardWidth, cardHeight := m.whichKeyLayout(width)
+	cardHeight = min(cardHeight, height)
+	tallest := 0
+	for _, column := range columns {
+		tallest = max(tallest, len(column.entries))
+	}
+	inner := make([]string, max(0, cardHeight-2))
+	chosen := m.actionMenuIndex % max(1, len(entries))
+	shift := whichKeyShift(columns, chosen, perBand, tallest, len(inner))
+	for band := 0; band*perBand < len(columns); band++ {
+		top := band*(tallest+2) - shift
+		for slot := 0; slot < perBand && band*perBand+slot < len(columns); slot++ {
+			column := columns[band*perBand+slot]
+			put := func(row int, text string) {
+				if row >= 0 && row < len(inner) {
+					inner[row] = padANSI(inner[row], slot*columnWidth) + padANSI(text, columnWidth)
+				}
+			}
+			put(top, paint(mutedStyle, column.name))
+			for line, index := range column.entries {
+				entry := entries[index]
+				text := paint(accentStyle, keyName(entry.key)) + " " + paint(textStyle, ansi.Truncate(entry.label, columnWidth-ansi.StringWidth(keyName(entry.key))-3, "…"))
+				// The mark shows the chosen entry without color too.
+				if index == chosen {
+					text = onBackground(paint(accentStyle, cursorGlyph())+text, columnWidth-1, selectedColor)
+				} else {
+					text = " " + text
+				}
+				put(top+1+line, text)
+			}
+		}
+	}
+	title := "view"
+	if m.menu == menuKindActions {
+		title = "actions"
+		if selected, ok := m.selected(); ok {
+			title = m.previewTitle(selected)
+		}
+	}
+	card := boxLines(title, inner, cardWidth)
+	return card, max(0, width-cardWidth-1), max(0, height-len(card))
+}
+
+// paletteCard is the command palette: the query, then the matching actions.
+func (m dashboardModel) paletteCard(width, height int) ([]string, int, int) {
+	cardWidth := min(64, width-4)
+	matches := m.paletteMatches()
+	input := m.actionTextInput
+	styleTextInput(&input)
+	input.Prompt = ""
+	input.Width = max(1, cardWidth-6)
+	input.SetCursor(input.Position())
+	inner := []string{paint(accentStyle, ":") + " " + input.View(), ""}
+	visible := min(len(matches), max(1, height-6), 12)
+	start := max(0, min(m.paletteIndex-visible+1, len(matches)-visible))
+	for index := start; index < start+visible; index++ {
+		entry := matches[index]
+		key := keyName(entry.key)
+		if entry.group != "" && m.menuOnlyKey(entry) {
+			key = "␣ " + key
+		}
+		text := padANSI(paint(textStyle, ansi.Truncate(entry.label, cardWidth-18, "…")), cardWidth-16) + paint(mutedStyle, fmt.Sprintf("%10s", key))
+		if index == m.paletteIndex {
+			text = onBackground(paint(accentStyle, cursorGlyph())+" "+text, cardWidth-4, selectedColor)
+		} else {
+			text = "  " + text
+		}
+		inner = append(inner, text)
+	}
+	if len(matches) == 0 {
+		inner = append(inner, paint(mutedStyle, "No action matches."))
+	}
+	card := boxLines("command", inner, cardWidth)
+	return card, (width - cardWidth) / 2, max(0, min(height/4, height-len(card)))
+}
+
+// menuOnlyKey reports a palette entry whose key works only inside the Space
+// card, so the palette shows it with the Space prefix.
+func (m dashboardModel) menuOnlyKey(entry actionMenuEntry) bool {
+	if entry.menuOnly {
+		return true
+	}
+	view := m
+	view.menu = menuKindView
+	return slices.ContainsFunc(view.viewMenuEntries(), func(candidate actionMenuEntry) bool { return candidate.action == entry.action }) && entry.key != "f" && entry.key != "z" && entry.key != "N"
+}
+
+// whichKeyShift is how many rows a card cut short by a small terminal scrolls
+// so the chosen entry shows.
+func whichKeyShift(columns []whichKeyColumn, chosen, perBand, tallest, rows int) int {
+	for position, column := range columns {
+		if line := slices.Index(column.entries, chosen); line >= 0 {
+			return max(0, (position/max(1, perBand))*(tallest+2)+1+line-rows+1)
+		}
+	}
+	return 0
+}
+
+// actionMenuEntryAt maps a click to the card entry drawn at that cell.
+func (m dashboardModel) actionMenuEntryAt(x, y int) (int, bool) {
+	entries, columns := m.whichKeyColumns()
+	columnWidth, perBand, _, _ := m.whichKeyLayout(m.width)
+	card, left, top := m.whichKeyCard(m.width, m.contentHeight())
+	row, column := y-1-top-1, (x-left-2)/max(1, columnWidth)
+	if y-1 < top || y-1 >= top+len(card) || x < left+2 || column >= perBand {
+		return 0, false
+	}
+	tallest := 0
+	for _, entry := range columns {
+		tallest = max(tallest, len(entry.entries))
+	}
+	row += whichKeyShift(columns, m.actionMenuIndex%max(1, len(entries)), perBand, tallest, len(card)-2)
+	band, line := row/(tallest+2), row%(tallest+2)-1
+	at := band*perBand + column
+	if line < 0 || at >= len(columns) || line >= len(columns[at].entries) {
+		return 0, false
+	}
+	return slices.Index(entries, entries[columns[at].entries[line]]), true
+}
+
+// boxLines frames lines in a rounded card with a title in its top edge.
+func boxLines(title string, lines []string, width int) []string {
+	inner := width - 4
+	head := paint(borderStyle, "╭─ ") + paint(headerStyle, ansi.Truncate(title, max(1, inner-2), "…")) + " "
+	out := []string{head + paint(borderStyle, strings.Repeat("─", max(0, width-ansi.StringWidth(head)-1))+"╮")}
+	for _, line := range lines {
+		out = append(out, paint(borderStyle, "│ ")+padANSI(ansi.Truncate(line, inner, ""), inner)+paint(borderStyle, " │"))
+	}
+	return append(out, paint(borderStyle, "╰"+strings.Repeat("─", max(0, width-2))+"╯"))
+}
+
+// overlay draws card over lines with its top left corner at column x, line y.
+func overlay(lines, card []string, x, y int) []string {
+	out := slices.Clone(lines)
+	for index, row := range card {
+		at := y + index
+		if at < 0 || at >= len(out) {
+			continue
+		}
+		base := out[at]
+		width := ansi.StringWidth(base)
+		cardWidth := ansi.StringWidth(row)
+		out[at] = padANSI(ansi.Cut(base, 0, x), x) + row + ansi.Cut(base, min(width, x+cardWidth), width)
+	}
+	return out
+}
+
+// onBackground paints a line's background, keeping the colors of its text:
+// every reset inside it switches the background back on.
+func onBackground(line string, width int, color lipgloss.TerminalColor) string {
+	line = padANSI(line, width)
+	before, _, ok := strings.Cut(paint(lipgloss.NewStyle().Background(color), "\x00"), "\x00")
+	if !ok || before == "" {
+		return line
+	}
+	return before + strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+before) + "\x1b[0m"
+}
+
+// renderHeader is the header band: the wordmark, the tabs, and on the right
+// what the tab counts and any refresh state.
+func (m dashboardModel) renderHeader(width int) string {
+	line := " " + paint(accentStyle, "jumpmux") + "  "
+	for tab, name := range tabNames {
+		if width < 60 && tab != m.tab {
+			continue
+		}
+		if tab == m.tab {
+			line += paint(headerStyle.Underline(true), name)
+		} else {
+			line += paint(mutedStyle, name)
+		}
+		line += "  "
+	}
+	right := m.headerStatus()
+	if state := m.refreshState(); state != "" {
+		right = paint(mutedStyle, state) + "  " + right
+	}
+	room := width - ansi.StringWidth(line) - 1
+	if ansi.StringWidth(right) > room {
+		right = ansi.TruncateLeft(right, ansi.StringWidth(right)-max(0, room), "")
+	}
+	line = padANSI(line, width-ansi.StringWidth(right)-1) + right + " "
+	return onBackground(line, width, currentRowColor)
+}
+
+var tabNames = [tabCount]string{tabTree: "Tree", tabSessions: "Sessions", tabThreads: "History"}
+
+// headerStatus is the header's right side: the agent states on Tree, the
+// session counts on Sessions, and the count on History.
+func (m dashboardModel) headerStatus() string {
+	switch m.tab {
+	case tabSessions:
+		live, local := 0, 0
+		for _, session := range m.sessions {
+			if session.muxSessionID != "" {
+				live++
+			}
+			if session.sessionSource != "remote" {
+				local++
+			}
+		}
+		return paint(mutedStyle, fmt.Sprintf("%d live · %d local", live, local))
+	case tabThreads:
+		label := fmt.Sprintf("%d sessions", len(m.threadRows()))
+		if m.threadProject {
+			label += " · " + strings.ToLower(m.threadScopeLabel())
+		}
+		return paint(mutedStyle, label)
+	}
+	var parts []string
+	if m.scope == scopeSession {
+		parts = append(parts, paint(mutedStyle, "this session"))
+	}
+	if m.worktreeScopeAll {
+		parts = append(parts, paint(mutedStyle, "all repos"))
+	}
+	question, unseen, working := agentCounts(m.agents)
+	idle := len(m.agents) - question - unseen - working
+	for _, count := range []struct {
+		n     int
+		agent item
+	}{{question, item{status: "question"}}, {unseen, item{status: "done"}}, {working, item{status: "working", updated: m.now}}, {idle, item{status: "done", seen: true}}} {
+		if count.n > 0 {
+			mark, style := agentGlyph(count.agent, m.now)
+			parts = append(parts, paint(style.Bold(true), fmt.Sprintf("%s %d", mark, count.n)))
+		}
+	}
+	return strings.Join(parts, "  ")
+}
+
+func (m dashboardModel) tabHitboxes() [tabCount][2]int {
+	var hitboxes [tabCount][2]int
+	start := 1 + ansi.StringWidth("jumpmux") + 2
+	for tab, name := range tabNames {
+		if m.width < 60 && tab != m.tab {
+			continue
+		}
+		hitboxes[tab] = [2]int{start, start + ansi.StringWidth(name)}
+		start += ansi.StringWidth(name) + 2
+	}
+	return hitboxes
+}
+
+// statusPill is the mode at the left of the status bar.
+func statusPill(text string, style lipgloss.Style) string {
+	return paint(style.Reverse(true).Bold(true), " "+text+" ")
+}
+
+// statusBar draws the status bar: the pill, then body, then right aligned at
+// the end, on the band color.
+func statusBar(width int, pill, body, right string) string {
+	line := " " + pill + " " + body
+	room := width - ansi.StringWidth(right) - 2
+	line = padANSI(ansi.Truncate(line, max(0, room), "…"), max(0, room)) + " " + right + " "
+	return onBackground(ansi.Truncate(line, width, ""), width, currentRowColor)
+}
+
+// keyHint is a key and what it does, as the status bar and the diff view show them.
+func keyHint(key, label string) string {
+	return paint(textStyle.Bold(true), keyName(key)) + " " + paint(mutedStyle, label)
+}
+
+// fitHints keeps the hints that fit in width, in order.
+func fitHints(width int, hints []string) string {
+	line := ""
+	for _, hint := range hints {
+		next := hint
+		if line != "" {
+			next = line + "  " + hint
+		}
+		if ansi.StringWidth(next) > width {
+			break
+		}
+		line = next
+	}
+	return line
+}
+
+func (m dashboardModel) modePill() string {
+	switch m.tab {
+	case tabSessions:
+		return statusPill(strings.ToLower(m.sessionFilter.label()), mutedStyle)
+	case tabThreads:
+		return statusPill(strings.ToLower(m.threadFilter.label()), mutedStyle)
+	}
+	switch {
+	case m.treeBoard && m.treeLens != lensAll:
+		// A filter restored from the last run must show, or the board looks short.
+		return statusPill("board · "+strings.ToLower(m.treeLens.label()), warningStyle)
+	case m.treeBoard:
+		return statusPill("board", infoStyle)
+	case m.treeLens != lensAll:
+		return statusPill(strings.ToLower(m.treeLens.label()), warningStyle)
+	}
+	return statusPill("all", mutedStyle)
+}
+
+// rowHints are the status bar's keys for the selected row: four, plus h where
+// the row's project folds.
+func (m dashboardModel) rowHints() []string {
+	selected, ok := m.selected()
+	_, waiting := nextAttentionAgent(m.agents)
+	switch m.tab {
+	case tabSessions:
+		hints := []string{keyHint("enter", strings.ToLower(m.openVerb())), keyHint("ctrl+f", "filter"), keyHint("ctrl+g", map[bool]string{true: "recent", false: "grouped"}[m.sessionSortRecent])}
+		if ok && selected.muxSessionID != "" {
+			hints = append(hints, keyHint("ctrl+r", "kill"))
+		}
+		return hints
+	case tabThreads:
+		return []string{keyHint("enter", strings.ToLower(m.openVerb())), keyHint("ctrl+o", "fork"), keyHint("ctrl+f", "filter"), keyHint("ctrl+a", strings.ToLower(m.threadScopeLabel()))}
+	}
+	peek := keyHint("p", map[bool]string{true: "close peek", false: "peek"}[m.peek])
+	switch {
+	case !ok:
+		return []string{keyHint("c", "new agent"), keyHint("a", "add worktree"), keyHint("/", "search")}
+	case selected.kind == treeGroupKind:
+		return []string{keyHint("enter", map[bool]string{true: "jump", false: "open"}[len(selected.agents) > 0]), keyHint("l", "open"), keyHint("z", "open all")}
+	case selected.kind == "worktree":
+		return append([]string{keyHint("enter", "open shell"), keyHint("c", "new agent"), keyHint("d", "diff"), peek}, m.foldHint(selected)...)
+	}
+	hints := []string{keyHint("enter", map[bool]string{true: "answer", false: "jump"}[selected.status == "question"]), keyHint("i", "reply"), peek}
+	if waiting {
+		hints = append(hints, keyHint("n", "next"))
+	} else {
+		hints = append(hints, keyHint("d", "diff"))
+	}
+	return append(hints, m.foldHint(selected)...)
+}
+
+// foldHint offers h on a row of a project with more than one row, where the
+// guides show a group that folds. It is last, so a narrow bar drops it first.
+func (m dashboardModel) foldHint(selected item) []string {
+	if m.tab != tabTree || m.treeBoard || m.treeLens != lensAll || m.query != "" || selected.group == "" {
+		return nil
+	}
+	count := 0
+	for _, row := range m.rows() {
+		if row.group == selected.group {
+			count++
+		}
+	}
+	if count < 2 {
+		return nil
+	}
+	return []string{keyHint("h", "fold")}
+}
+
+// renderFooter is the status bar. Its pill names the mode; the rest is the
+// input, question, error, or the keys of the selected row.
+func (m dashboardModel) renderFooter(width int) string {
+	right := keyHint("space", "actions") + "  " + keyHint("?", "keys")
+	if m.searchFirst() {
+		right = keyHint("space", "actions") + "  " + keyHint("ctrl+c", "quit")
+	}
+	inputLine := func(pill, label, verb string) string {
+		input := m.actionTextInput
+		styleTextInput(&input)
+		keys := keyHint("enter", verb) + "  " + keyHint("esc", "cancel")
+		input.Width = max(1, width-ansi.StringWidth(pill+label+keys)-8)
+		input.SetCursor(input.Position())
+		return statusBar(width, pill, paint(mutedStyle, label)+input.View(), keys)
+	}
+	if m.themePicker {
+		input := m.themePickerInput
+		styleTextInput(&input)
+		keys := keyHint("enter", "apply") + "  " + keyHint("esc", "cancel")
+		input.Width = max(1, width-ansi.StringWidth(keys)-20)
+		input.SetCursor(input.Position())
+		return statusBar(width, statusPill("theme", accentStyle), input.View(), keys)
+	}
+	if m.actionMenu {
+		return statusBar(width, statusPill(map[menuKind]string{menuKindActions: "actions", menuKindView: "view"}[m.menu], accentStyle), paint(mutedStyle, "press a key"), keyHint("esc", "close"))
+	}
+	switch m.action {
+	case actionPalette:
+		return statusBar(width, statusPill("command", accentStyle), paint(mutedStyle, "type to find an action"), keyHint("enter", "run")+"  "+keyHint("esc", "close"))
+	case actionAddWorktree:
+		verb := "create"
+		if m.branchRefs != nil && m.branchRefs.plan(strings.TrimSpace(m.actionTextInput.Value())).source == branchCheckedOut {
+			verb = "open"
+		}
+		return inputLine(statusPill("add worktree", accentStyle), "branch: ", verb)
+	case actionAgentPrompt:
+		return inputLine(statusPill("new agent", accentStyle), "prompt: ", "name")
+	case actionAgentBranch:
+		label := "branch: "
+		if m.agentNameFallback {
+			label = "naming failed, branch: "
+		}
+		return inputLine(statusPill("new agent", accentStyle), label, "create")
+	case actionQuickPrompt:
+		target := ansi.Truncate(cmp.Or(paneLocation(m.actionTarget), m.actionTarget.pane), max(8, width/4), "…")
+		return inputLine(statusPill("reply", accentStyle), target+" "+cursorGlyph()+" ", "send")
+	case actionCopy:
+		var hints []string
+		for _, choice := range copyChoices {
+			hints = append(hints, keyHint(choice.key, choice.label))
+		}
+		return statusBar(width, statusPill("copy", accentStyle), fitHints(width-30, hints), keyHint("esc", "cancel"))
+	case actionRunning:
+		return statusBar(width, statusPill("working", infoStyle), paint(infoStyle, "Working…"), "")
+	case actionAgentNaming:
+		return statusBar(width, statusPill("new agent", accentStyle), paint(infoStyle, "Naming branch…"), keyHint("esc", "cancel"))
+	case actionCloning:
+		if m.cloneStopping {
+			return statusBar(width, statusPill("clone", infoStyle), paint(infoStyle, "Stopping the clone…"), "")
+		}
+		elapsed := m.now.Sub(m.cloneStarted).Truncate(time.Second)
+		clock := fmt.Sprintf(" %d:%02d", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
+		name := ansi.Truncate(safeText(m.actionTarget.title), max(1, width-40), "…")
+		return statusBar(width, statusPill("clone", infoStyle), paint(infoStyle, "Cloning "+name+"…"+clock), keyHint("esc", "cancel"))
+	case actionRemoveMerged:
+		keys, question := keyHint("esc", "cancel"), "Checking merged worktrees…"
+		if ready := len(m.mergedReady()); ready > 0 {
+			keys = keyHint("enter", "remove") + "  " + keyHint("D", "+ branches") + "  " + keys
+			question = fmt.Sprintf("Remove %d merged worktrees?", ready)
+		} else if m.mergedSkips != nil {
+			question = "Nothing to remove."
+		}
+		return statusBar(width, statusPill("remove", dangerStyle), paint(textStyle.Bold(true), question), keys)
+	}
+	if m.confirming() {
+		name, verb, pillStyle := m.displayWorktree(m.actionTarget), "remove", dangerStyle
+		if m.action == actionRemoveSession || m.action == actionRemoveAgent || m.action == actionCloneRepository {
+			name = m.actionTarget.title
+		}
+		switch m.action {
+		case actionRemoveAgent:
+			verb, name = "close", paneLocation(m.actionTarget)
+		case actionRemoveSession:
+			verb = "kill"
+		case actionCloneRepository:
+			verb, pillStyle = "clone", accentStyle
+		case actionCleanupWorktree:
+			name, verb, pillStyle = "stale record", "erase", warningStyle
+		case actionRebaseWorktree:
+			verb, pillStyle = "rebase", warningStyle
+		case actionMergeWorktree:
+			verb, pillStyle = "merge", warningStyle
+		}
+		keys := keyHint("enter", verb) + "  "
+		if m.action == actionRemoveWorktree {
+			keys = ""
+			_, clean := m.removeMode("enter")
+			switch {
+			case clean:
+				keys = keyHint("enter", verb) + "  "
+			case m.removeChanges != nil && len(m.removePanes) == 0:
+				keys = keyHint("s", "stash") + "  " + keyHint("F", "discard") + "  "
+			}
+		}
+		keys += keyHint("esc", "cancel")
+		question := strings.ToUpper(verb[:1]) + verb[1:] + " " + safeText(name) + "?"
+		return statusBar(width, statusPill(verb, pillStyle), paint(textStyle.Bold(true), question), keys)
+	}
+	viewErr := m.err
+	if viewErr == nil {
+		viewErr = [tabCount]error{tabTree: cmp.Or(m.agentErr, m.worktreeErr), tabSessions: m.sessionsErr, tabThreads: m.threadsErr}[m.tab]
+	}
+	if viewErr != nil {
+		keys := ""
+		if m.err != nil {
+			keys = keyHint("esc", "dismiss")
+		}
+		return statusBar(width, statusPill("error", dangerStyle), paint(dangerStyle, dashboardErrorText(viewErr)), keys)
+	}
+	if m.filter {
+		input := m.filterInputs[m.tab]
+		styleTextInput(&input)
+		input.Prompt = ""
+		count := fmt.Sprintf("%d matches", len(m.rows()))
+		if m.tab == tabTree {
+			count = fmt.Sprintf("%d rows", len(m.rows()))
+		}
+		keys := paint(mutedStyle, count) + "  " + keyHint("esc", "clear")
+		input.Width = max(1, width-ansi.StringWidth(keys)-14)
+		input.SetCursor(input.Position())
+		pill := statusPill("/", accentStyle)
+		if m.searchFirst() {
+			pill = statusPill("search", accentStyle)
+		}
+		return statusBar(width, pill, input.View(), keys)
+	}
+	if m.notice != "" && m.now.Before(m.noticeUntil) {
+		return statusBar(width, m.modePill(), paint(successStyle, dashboardIcon("󰄬", "OK")+" "+safeText(m.notice)), right)
+	}
+	body := fitHints(width-ansi.StringWidth(right)-ansi.StringWidth(m.modePill())-6, m.rowHints())
+	if m.query != "" {
+		body = paint(mutedStyle, "/"+truncate(safeText(m.query), 12)) + "  " + body
+	}
+	return statusBar(width, m.modePill(), body, right)
+}
+
+func (m dashboardModel) prioritizedFooterWithBase(width int, candidates, base []string) string {
+	right := strings.Join(base, "  ")
+	return statusBar(width, "", fitHints(width-ansi.StringWidth(right)-4, candidates), right)
+}
+
+func (m dashboardModel) renderFooterError(width int, err error) string {
+	return statusBar(width, statusPill("error", dangerStyle), paint(dangerStyle, dashboardErrorText(err)), keyHint("esc", "dismiss"))
+}
+
+func footerCommand(key, label string) string { return keyHint(key, label) }

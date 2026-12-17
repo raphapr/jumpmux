@@ -93,6 +93,8 @@ type item struct {
 	repo string
 	// thread holds what the Threads tab shows of a Pi session file; target is the file.
 	thread threadRecord
+	// group is the project a Tree row belongs to.
+	group string
 }
 
 type worktree struct {
@@ -153,16 +155,16 @@ func fileExists(path string) bool {
 
 func dashboardTab(name string) (int, error) {
 	switch name {
-	case "agents":
-		return tabAgents, nil
-	case "worktrees":
-		return tabWorktrees, nil
+	// The Tree tab replaced Agents and Worktrees; their names still open it, so
+	// existing key bindings keep working.
+	case "tree", "agents", "worktrees":
+		return tabTree, nil
 	case "sessions":
 		return tabSessions, nil
 	case "history":
 		return tabThreads, nil
 	default:
-		return 0, fmt.Errorf("invalid tab %q: want agents, worktrees, sessions, or history", name)
+		return 0, fmt.Errorf("invalid tab %q: want tree, sessions, or history", name)
 	}
 }
 
@@ -171,17 +173,17 @@ func main() {
 		exitOnError(err)
 		return
 	}
-	initialTab := tabAgents
+	initialTab := tabTree
 	for index := 1; index < len(os.Args); index++ {
 		switch os.Args[index] {
 		case "-h", "--help":
-			fmt.Print("jumpmux — dashboard for Git worktrees, live Pi agents, tmux sessions, and Pi session history\n\nUsage:\n  jumpmux [-t|--tab <agents|worktrees|sessions|history>]\n  jumpmux agent <list|open> ...\n  jumpmux agent new <prompt> [--branch <name>] [--repo <path>] [--background]\n  jumpmux worktree add <branch> [--detach] [--json]\n  jumpmux worktree <list|open|diff|pr|remove|cleanup|rebase|merge> ...\n  jumpmux session <list|open|last|rename|remove> ...\n  jumpmux session clone <owner/repo>\n  jumpmux history <list|open|fork> ...\n  jumpmux [--list|--version|setup]\n\nResource commands use singular nouns; --tab values use plural tab names. Destructive commands prompt for confirmation; append --yes for non-interactive use.\n")
+			fmt.Print("jumpmux — dashboard for Git worktrees, live Pi agents, tmux sessions, and Pi session history\n\nUsage:\n  jumpmux [-t|--tab <tree|sessions|history>]\n  jumpmux agent <list|open|next|prev> ...\n  jumpmux status\n  jumpmux agent new <prompt> [--branch <name>] [--repo <path>] [--background]\n  jumpmux worktree add <branch> [--detach] [--json]\n  jumpmux worktree <list|open|diff|pr|remove|cleanup|rebase|merge> ...\n  jumpmux session <list|open|last|rename|remove> ...\n  jumpmux session clone <owner/repo>\n  jumpmux history <list|open|fork> ...\n  jumpmux [--list|--version|setup]\n\nResource commands use singular nouns. Destructive commands prompt for confirmation; append --yes for non-interactive use.\n")
 			return
 		case "-t", "--tab":
 			flag := os.Args[index]
 			index++
 			if index >= len(os.Args) {
-				exitOnError(fmt.Errorf("%s requires agents, worktrees, or sessions", flag))
+				exitOnError(fmt.Errorf("%s requires tree, sessions, or history", flag))
 			}
 			var err error
 			initialTab, err = dashboardTab(os.Args[index])
@@ -347,7 +349,10 @@ func worktreeGitDetails(items []item) []item {
 	return items
 }
 
-func agentGitDetails(agents []item) []item {
+// agentGitDetails reads each agent folder's Git state and, with withPR, its
+// pull request too. Git takes milliseconds and gh up to seconds, so the
+// dashboard asks for each apart and Git cells never wait for GitHub.
+func agentGitDetails(agents []item, withPR bool) []item {
 	seen := make(map[string]bool, len(agents))
 	items := make([]item, 0, len(agents))
 	for _, agent := range agents {
@@ -363,11 +368,14 @@ func agentGitDetails(agents []item) []item {
 			item.gitLoaded = true
 			return item
 		}
+		if !withPR {
+			return item
+		}
 		if item.branch == "main" || item.branch == "master" {
 			item.prLoaded = true
 			return item
 		}
-		pullRequests, loaded := listPullRequests(item.cwd)
+		pullRequests, loaded := listBranchPullRequests(item.cwd, item.branch)
 		item.prLoaded = loaded
 		if pr, ok := pullRequestForBranch(item.cwd, item.branch, pullRequests[item.branch]); ok {
 			item.prNumber, item.prState, item.prDraft, item.prCheck = pr.Number, pr.State, pr.Draft, pr.Check

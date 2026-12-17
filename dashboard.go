@@ -22,12 +22,30 @@ import (
 	"github.com/sahilm/fuzzy"
 )
 
+// The tab bar, in order. Tree shows agents and worktrees grouped by project.
 const (
-	tabAgents = iota
-	tabWorktrees
+	tabTree = iota
 	tabSessions
 	tabThreads
 	tabCount
+)
+
+// stepTab is the tab after or before tab, wrapping around.
+func stepTab(tab, step int) int {
+	return (tab + step + tabCount) % tabCount
+}
+
+// rowActions is the action set of the selected row: a Tree row acts by its
+// kind, and the Sessions and History rows by their tab.
+type rowActions uint8
+
+const (
+	actionsNone rowActions = iota
+	actionsAgent
+	actionsWorktree
+	actionsProject
+	actionsSession
+	actionsThread
 )
 
 type threadFilter uint8
@@ -66,18 +84,20 @@ const (
 	gitRefreshPeriod = 5 * time.Second
 	// worktreeFullRefreshPeriod bounds how stale an idle, unselected row can get.
 	worktreeFullRefreshPeriod = 30 * time.Second
+	treeThreadsPeriod         = 30 * time.Second
 	previewRefreshPeriod      = 500 * time.Millisecond
-	clockInterval             = 250 * time.Millisecond
-	staleThreshold            = time.Hour
-	maxDiffOutput             = 1 << 20
+	// One animation frame per redraw. Tree draws in under a millisecond, so it
+	// animates at 8 fps; the other views cost more per frame and use 4 fps.
+	clockInterval     = 250 * time.Millisecond
+	treeClockInterval = 125 * time.Millisecond
+	staleThreshold    = time.Hour
+	maxDiffOutput     = 1 << 20
 )
 
 var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-var nerdFontEnabled = true
-
 var (
-	selectedColor                                      lipgloss.AdaptiveColor
+	selectedColor, currentRowColor                     lipgloss.AdaptiveColor
 	textColor, dimmedColor, borderColor, headerColor   lipgloss.AdaptiveColor
 	keycapColor, infoColor, successColor, warningColor lipgloss.AdaptiveColor
 	dangerColor, accentColor                           lipgloss.AdaptiveColor
@@ -125,7 +145,6 @@ type dashboardModel struct {
 	preview                                                   previewData
 	previewOffset, diffOff, rightOffset, xOffset, previewSize int
 	previewEnabled                                            [tabCount]bool
-	columnOrder                                               [tabCount][]string
 	previewOverride                                           [tabCount]int8
 	panelFocus, helpOffset                                    int
 	previewFocused, focused                                   bool
@@ -135,7 +154,9 @@ type dashboardModel struct {
 	loading                                                               bool
 	agentsLoaded, worktreesLoaded, sessionsLoaded                         bool
 	lastRefresh                                                           [tabCount]time.Time
+	agentsRefreshed, worktreesRefreshed                                   time.Time
 	agentsInFlight, agentGitInFlight, worktreesInFlight, sessionsInFlight bool
+	agentPRInFlight                                                       bool
 	agentGitRefreshed, worktreeGitRefreshed, worktreeFullRefreshed        time.Time
 	worktreePending                                                       int
 	err, agentErr, worktreeErr, sessionsErr                               error
@@ -176,6 +197,25 @@ type dashboardModel struct {
 	threadFilter                    threadFilter
 	threadProject, threadSortRecent bool
 
+	// Tree tab state. Folds, filter, board, and density persist via saveView; peek does not.
+	treeClosed           map[string]bool
+	treeLens             treeLens
+	treeBoard, treeComfy bool
+	peek                 bool
+	// menu is which which-key card actionMenu shows; paletteIndex is the
+	// selected command palette match.
+	menu         menuKind
+	paletteIndex int
+	// reviewComments are the diff notes waiting to go to the agent; reviewPick
+	// is true while a diff line is being chosen for a new one.
+	reviewComments []reviewComment
+	reviewTarget   string // row the comments belong to
+	reviewPick     bool
+	reviewCursor   int
+	// frameRows holds rows() for the length of one View call only. View has a
+	// value receiver, so the stored model never keeps it.
+	frameRows *[]item
+
 	// cloneCancel stops the clone in flight. cloneStopping waits for it to
 	// remove its partial directory; cloneQuit then quits.
 	cloneCancel   context.CancelFunc
@@ -196,6 +236,9 @@ type dashboardData struct {
 type dashboardDataMsg dashboardData
 
 type agentGitMsg []item
+
+// agentPRMsg is agentGitMsg with pull requests, which arrive seconds later.
+type agentPRMsg []item
 
 type sessionDataMsg struct {
 	generation uint64
@@ -229,6 +272,10 @@ const (
 	actionCloneRepository
 	actionCloning
 	actionFetch // tags a fetch result; never a prompt
+	actionQuickPrompt
+	actionCopy
+	actionReviewComment
+	actionPalette
 	actionRunning
 )
 
@@ -248,13 +295,34 @@ const (
 	menuFetch
 	menuRemoveMerged
 	menuForkThread
+	menuQuickPrompt
+	menuCopy
+	menuShell
+	menuPastSessions
+	menuPrevAttention
+	menuView
+	menuPalette
+	menuBoard
+	menuDensity
+	menuPinPreview
+	menuScope
+	menuAllRepos
+	menuTheme
+	menuGlyphs
+	menuFoldAll
+	menuFilter
+	menuHelp
+	menuNoAgent
 )
 
+// actionMenuEntry is one action. group is its column in the which-key card;
+// a menuOnly action runs only from a menu, so its letter stays free in the list.
 type actionMenuEntry struct {
-	action menuAction
-	label  string
-	key    string
-	footer string
+	action   menuAction
+	label    string
+	key      string
+	group    string
+	menuOnly bool
 }
 
 // branchRefsMsg carries the snapshot behind the Add worktree panel; request
@@ -387,9 +455,9 @@ type clockMsg time.Time
 type previewTickMsg uint64
 
 func newDashboard(cwd string) dashboardModel {
-	nerdFontEnabled = true
+	glyphMode = glyphsUnicode
 	applyColorScheme(schemeDefault)
-	return dashboardModel{cwd: cwd, now: time.Now(), width: 80, height: 24, previewSize: defaultPreviewSize, previewEnabled: [tabCount]bool{true, true, true, true}, scheme: schemeDefault, focused: true, columnOrder: defaultColumns, worktreeGeneration: 1, agentGit: map[string]item{}, gitCache: map[string]item{}, prCache: map[string]item{}, filterInputs: [tabCount]textinput.Model{newTextInput("/"), newTextInput("/"), newTextInput("search: "), newTextInput("search: ")}, themePickerInput: newTextInput("filter: "), actionTextInput: newTextInput(""), agentsInFlight: true, worktreesInFlight: true, sessionsInFlight: true}
+	return dashboardModel{cwd: cwd, now: time.Now(), width: 80, height: 24, previewSize: defaultPreviewSize, previewEnabled: [tabCount]bool{true, true, true}, scheme: schemeDefault, focused: true, worktreeGeneration: 1, agentGit: map[string]item{}, gitCache: map[string]item{}, prCache: map[string]item{}, filterInputs: [tabCount]textinput.Model{newTextInput("/"), newTextInput("search: "), newTextInput("search: ")}, themePickerInput: newTextInput("filter: "), actionTextInput: newTextInput(""), agentsInFlight: true, worktreesInFlight: true, sessionsInFlight: true}
 }
 
 func newTextInput(prompt string) textinput.Model {
@@ -482,90 +550,27 @@ func (m *dashboardModel) cycleSessionFilter() tea.Cmd {
 }
 
 func (m *dashboardModel) setNotice(value string) {
-	m.notice, m.noticeUntil = value, m.now.Add(2*time.Second)
+	m.notice, m.noticeUntil = value, m.now.Add(1200*time.Millisecond)
 }
 
 func (m *dashboardModel) clearActionError() { m.err = nil }
 
+// togglePreview shows or hides the preview and saves it for the tab; a failed save keeps the toggle.
 func (m *dashboardModel) togglePreview() tea.Cmd {
-	if m.previewShown() {
+	if m.previewPinned() {
 		m.previewOverride[m.tab] = -1
 		m.preview, m.loading = previewData{}, false
 		m.setNotice("Preview hidden")
+		m.err = savePreviewEnabled(m.tab, false)
 		return nil
 	}
 	m.previewOverride[m.tab] = 1
 	m.setNotice("Preview shown")
+	m.err = savePreviewEnabled(m.tab, true)
 	if selected, ok := m.selected(); ok {
 		return m.requestPreview(selected)
 	}
 	return nil
-}
-
-func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
-	selected, ok := m.selected()
-	if !ok {
-		switch m.tab {
-		case tabAgents:
-			return []actionMenuEntry{newAgentMenuEntry}
-		case tabWorktrees:
-			return []actionMenuEntry{{menuAddWorktree, "Add worktree", "a", "Add"}, newAgentMenuEntry}
-		case tabSessions:
-			return []actionMenuEntry{{menuPreviousSession, "Previous session", "P", "Previous"}}
-		default:
-			return nil
-		}
-	}
-	if m.tab == tabThreads {
-		return []actionMenuEntry{{menuOpen, m.openVerb(), "enter", m.openVerb()}, {menuForkThread, "Fork into a new session", "ctrl+o", "Fork"}}
-	}
-	if m.tab == tabSessions {
-		entries := []actionMenuEntry{{menuOpen, m.openVerb(), "O", m.openVerb()}}
-		if selected.muxSessionID != "" {
-			entries = append(entries, actionMenuEntry{menuRemove, "Remove session", "ctrl+r", "Remove"})
-		}
-		return append(entries, actionMenuEntry{menuPreviousSession, "Previous session", "P", "Previous"})
-	}
-	entries := []actionMenuEntry{{menuOpen, "Open", "o", "Open"}}
-	gitItem := m.gitItem(selected)
-	if m.tab == tabWorktrees {
-		entries = append([]actionMenuEntry{{menuAddWorktree, "Add worktree", "a", "Add"}, newAgentMenuEntry}, entries...)
-	}
-	entries = append(entries, actionMenuEntry{menuDiff, "View diff", "d", "Diff"})
-	if gitItem.prNumber != 0 {
-		entries = append(entries, actionMenuEntry{menuPR, "Open pull request", "p", "PR"})
-	}
-	if _, waiting := nextAttentionAgent(m.agents); waiting {
-		entries = append(entries, actionMenuEntry{menuNextAttention, "Next agent needing attention", "n", "Next"})
-	}
-	if m.tab == tabAgents && selected.status == "done" && !selected.seen {
-		entries = append(entries, actionMenuEntry{menuMarkAgentSeen, "Mark seen", "m", "Seen"})
-	}
-	if gitItem.branch != "" && !selected.prunable {
-		entries = append(entries, actionMenuEntry{menuFetch, "Fetch from remote", "f", "Fetch"})
-	}
-	if m.tab == tabAgents {
-		entries = append(entries, actionMenuEntry{menuRemove, "Remove agent", "r", "Remove"}, newAgentMenuEntry)
-	}
-	if m.tab == tabWorktrees {
-		if !selected.primary && !selected.prunable && selected.branch != "" && selected.branch != "detached" {
-			base := gitItem.baseBranch
-			if base == "" {
-				base = "default branch"
-			}
-			entries = append(entries, actionMenuEntry{menuRebase, "Rebase onto " + base, "b", "Rebase"}, actionMenuEntry{menuMerge, "Merge into " + base, "m", "Merge"})
-		}
-		if selected.prunable && !selected.locked && !selected.current {
-			entries = append(entries, actionMenuEntry{menuCleanup, "Clean up stale record", "x", "Clean"})
-		}
-		if count := len(m.mergedWorktrees()); count > 0 {
-			entries = append(entries, actionMenuEntry{menuRemoveMerged, fmt.Sprintf("Remove merged worktrees (%d)", count), "X", "Merged"})
-		}
-		if !selected.current && !selected.primary {
-			entries = append(entries, actionMenuEntry{menuRemove, "Remove worktree", "r", "Remove"})
-		}
-	}
-	return entries
 }
 
 // mergedWorktrees lists the shown worktrees whose pull request merged.
@@ -583,8 +588,15 @@ func (m dashboardModel) mergedWorktrees() []item {
 // selected worktree's on the Worktrees tab, which may show other repositories,
 // else the one the dashboard runs in.
 func (m dashboardModel) actionRepo() string {
-	if selected, ok := m.selected(); ok && m.tab == tabWorktrees && selected.repo != "" {
+	selected, ok := m.selected()
+	if ok && selected.kind == "worktree" && selected.repo != "" {
 		return selected.repo
+	}
+	// A Tree row of another project targets that project, not the launch directory.
+	if ok && m.tab == tabTree && selected.cwd != "" {
+		if _, err := os.Stat(selected.cwd); err == nil {
+			return selected.cwd
+		}
 	}
 	return m.cwd
 }
@@ -616,6 +628,17 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 	m.clearActionError()
 	selected, ok := m.selected()
 	switch action {
+	case menuView, menuPalette, menuHelp, menuTheme, menuPinPreview, menuGlyphs, menuBoard, menuDensity, menuFilter, menuNoAgent, menuFoldAll, menuScope, menuAllRepos, menuPrevAttention, menuPastSessions:
+		return m.executeViewAction(action)
+	case menuShell:
+		// An agent row opens a new shell window in the worktree it runs in.
+		if worktree, hosted := m.matchingWorktree(selected); ok && hosted {
+			worktree.pane = ""
+			m.action, m.err = actionRunning, nil
+			return m, tea.Exec(dashboardJumpCommand{selected: worktree}, func(err error) tea.Msg {
+				return worktreeActionMsg{quit: true, err: err}
+			})
+		}
 	case menuAddWorktree:
 		cmd := m.beginAddWorktree()
 		return m, cmd
@@ -627,7 +650,29 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 		return m, func() tea.Msg {
 			return worktreeActionMsg{notice: "Opened previous session", quit: true, err: switchToLastTmuxSession()}
 		}
+	case menuQuickPrompt:
+		if ok && selected.kind == "session" {
+			cmd := m.beginQuickPrompt(selected)
+			return m, cmd
+		}
+	case menuCopy:
+		if ok && selected.kind == "session" {
+			m.action, m.actionTarget = actionCopy, selected
+		}
 	case menuOpen, menuForkThread:
+		// A folded project jumps to its most urgent agent; without one it opens.
+		if ok && selected.kind == treeGroupKind {
+			if len(selected.agents) == 0 || selected.agents[0].kind != "session" {
+				delete(m.treeClosed, selected.target)
+				m.persistView()
+				m.restoreSelection(m.firstInGroup(selected.title))
+				if row, ok := m.selected(); ok {
+					return m, m.requestPreview(row)
+				}
+				return m, nil
+			}
+			selected = selected.agents[0]
+		}
 		if ok && selected.kind == "thread" {
 			fork := action == menuForkThread
 			m.action, m.err = actionRunning, nil
@@ -649,7 +694,12 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 			})
 		}
 	case menuDiff:
-		if ok {
+		if ok && selected.kind != treeGroupKind {
+			// Comments on another row's diff do not belong to this one.
+			if selected.target != m.reviewTarget {
+				m.reviewComments, m.reviewTarget = nil, selected.target
+			}
+			m.reviewPick = false
 			m.diff, m.diffBase, m.loading, m.panelFocus = true, false, true, panelLeft
 			m.diffRequest++
 			return m, loadDiff(selected, m.diffRequest, false)
@@ -690,6 +740,10 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 			m.beginCleanup(selected)
 		}
 	case menuRebase, menuMerge:
+		// An agent row of the Tree tab stands for the worktree it runs in.
+		if ok && selected.kind == "session" {
+			selected, ok = m.matchingWorktree(selected)
+		}
 		if ok {
 			worktreeAction := actionRebaseWorktree
 			if action == menuMerge {
@@ -709,7 +763,9 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 
 func (m *dashboardModel) openActionMenu() tea.Cmd {
 	m.clearActionError()
-	m.actionMenu, m.actionMenuIndex = true, 0
+	m.actionMenu, m.actionMenuIndex, m.menu = true, 0, menuKindActions
+	// A row with nothing to do, such as empty History, opens no card.
+	m.actionMenu = len(m.actionMenuEntries()) > 0
 	m.lastClickTarget, m.lastClickAt = "", time.Time{}
 	return nil
 }
@@ -734,8 +790,6 @@ func (m *dashboardModel) beginAddWorktree() tea.Cmd {
 	}
 	return tea.Batch(m.actionTextInput.Focus(), load)
 }
-
-var newAgentMenuEntry = actionMenuEntry{menuNewAgent, "New agent from prompt", "A", "Agent"}
 
 func (m *dashboardModel) beginNewAgent() tea.Cmd {
 	if err := requireTmuxWorktreeWindow(); err != nil {
@@ -786,7 +840,7 @@ func (m *dashboardModel) beginMarkAgentSeen(selected item) tea.Cmd {
 // keys; removeMergedWorktree repeats the checks when it runs.
 func (m *dashboardModel) beginRemoveMerged() tea.Cmd {
 	targets := m.mergedWorktrees()
-	if m.tab != tabWorktrees || len(targets) == 0 {
+	if m.tab != tabTree || len(targets) == 0 {
 		m.err = errors.New("no worktree has a merged pull request")
 		return nil
 	}
@@ -885,7 +939,7 @@ func (m *dashboardModel) beginCleanup(selected item) {
 }
 
 func (m *dashboardModel) beginWorktreeOperation(selected item, action dashboardAction) {
-	if m.tab != tabWorktrees || selected.prunable || selected.branch == "" || selected.branch == "detached" || selected.primary {
+	if selected.kind != "worktree" || selected.prunable || selected.branch == "" || selected.branch == "detached" || selected.primary {
 		m.err = errors.New("this worktree cannot be rebased or merged")
 		return
 	}
@@ -909,11 +963,12 @@ func (m *dashboardModel) beginRemove(selected item) tea.Cmd {
 		m.action, m.actionTarget = actionRemoveSession, selected
 		return nil
 	}
-	if m.tab == tabAgents {
+	// selected may be the target of an open prompt, not the row under the cursor.
+	if selected.kind == "session" {
 		m.action, m.actionTarget, m.err = actionRemoveAgent, selected, nil
 		return nil
 	}
-	if m.tab != tabWorktrees {
+	if selected.kind != "worktree" {
 		return nil
 	}
 	if selected.current {
@@ -990,10 +1045,10 @@ func newDashboardForLaunch(cwd, launchSessionID string) dashboardModel {
 	if configErr != nil {
 		model.err = configErr
 	} else {
-		model.scope, model.scheme, model.previewEnabled, model.columnOrder = config.defaultScope, config.theme, config.preview, config.columns
+		model.scope, model.scheme, model.previewEnabled = config.defaultScope, config.theme, config.preview
 	}
-	nerdFontEnabled = configErr != nil || !config.hasNerdFont || config.nerdFont
-	model.previewSize = loadPreviewSize()
+	glyphMode = config.glyphs
+	model.applyView(loadSettings())
 	applyColorScheme(model.scheme)
 	model.launchSessionID = launchSessionID
 	model.extensionMissing = !piExtensionInstalled()
@@ -1030,18 +1085,30 @@ func checkVisibility() tea.Cmd {
 func (m dashboardModel) active() bool { return m.focused && !m.hidden }
 
 // nextClock ticks fast only while the last frame drew a spinner. Otherwise the
-// screen only shows second-resolution clocks, and 250 ms ticks just redraw it.
-func nextClock(focused bool) tea.Cmd { return nextClockAfter(clockDelay(focused)) }
+// screen only shows second-resolution clocks, and fast ticks just redraw it.
+func nextClock(focused bool, frame time.Duration) tea.Cmd {
+	return nextClockAfter(clockDelay(focused, frame))
+}
 
-func clockDelay(focused bool) time.Duration {
+func clockDelay(focused bool, frame time.Duration) time.Duration {
 	if spinnerDrawn.Swap(false) && focused && !reducedMotion() {
-		return clockInterval
+		return frame
 	}
 	return time.Second
 }
 
+// nextClockAfter ticks on wall-clock multiples of interval, unlike tea.Tick,
+// which drifts; each tick is then exactly one animation frame later.
 func nextClockAfter(interval time.Duration) tea.Cmd {
-	return tea.Tick(interval, func(t time.Time) tea.Msg { return clockMsg(t) })
+	return tea.Every(interval, func(t time.Time) tea.Msg { return clockMsg(t) })
+}
+
+// frameInterval is how long one animation frame lasts in the current view.
+func (m dashboardModel) frameInterval() time.Duration {
+	if m.tab == tabTree && !m.help && !m.diff {
+		return treeClockInterval
+	}
+	return clockInterval
 }
 
 func nextPreviewTick(request uint64) tea.Cmd {
@@ -1056,7 +1123,11 @@ func refreshAgents() tea.Cmd {
 }
 
 func refreshAgentGit(agents []item) tea.Cmd {
-	return func() tea.Msg { return agentGitMsg(agentGitDetails(agents)) }
+	return func() tea.Msg { return agentGitMsg(agentGitDetails(agents, false)) }
+}
+
+func refreshAgentPR(agents []item) tea.Cmd {
+	return func() tea.Msg { return agentPRMsg(agentGitDetails(agents, true)) }
 }
 
 func refreshSessions(generation uint64) tea.Cmd {
@@ -1119,8 +1190,11 @@ func (m *dashboardModel) queueRefreshes() []tea.Cmd {
 		m.sessionGeneration++
 		commands = append(commands, refreshSessions(m.sessionGeneration))
 	}
-	// Threads are listed only while their tab is open.
-	if m.tab == tabThreads && !m.threadsInFlight {
+	// Threads are listed only while a tab that shows them is open. Tree needs
+	// them only for context sizes and past-session counts, so it rescans the
+	// session files every 30 seconds rather than every cycle.
+	treeDue := m.tab == tabTree && (m.threadsIndexing || m.now.Sub(m.lastRefresh[tabThreads]) >= treeThreadsPeriod)
+	if (m.tab == tabThreads || treeDue) && !m.threadsInFlight {
 		m.threadsInFlight = true
 		m.threadGeneration++
 		commands = append(commands, refreshThreads(m.threadGeneration))
@@ -1343,12 +1417,15 @@ func loadDiff(item item, request uint64, base bool) tea.Cmd {
 		var unstagedErr, stagedErr, untrackedErr, statusErr, branchErr error
 		var added, removed int
 		var group sync.WaitGroup
+		// Fixed prefixes: review comments read file names after a/ and b/,
+		// whatever diff.mnemonicPrefix or diff.noprefix say.
+		diff := []string{"diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"}
 		reads := []func(){
 			func() {
-				unstaged, unstagedTruncated, unstagedErr = gitOutputLimited(item.cwd, maxDiffOutput, "diff", "--no-ext-diff", "--no-color")
+				unstaged, unstagedTruncated, unstagedErr = gitOutputLimited(item.cwd, maxDiffOutput, diff...)
 			},
 			func() {
-				staged, stagedTruncated, stagedErr = gitOutputLimited(item.cwd, maxDiffOutput, "diff", "--no-ext-diff", "--no-color", "--cached")
+				staged, stagedTruncated, stagedErr = gitOutputLimited(item.cwd, maxDiffOutput, append(diff, "--cached")...)
 			},
 			func() { status, statusErr = gitOutput(item.cwd, "status", "--porcelain") },
 			func() { added, removed = diffStats(item.cwd) },
@@ -1358,7 +1435,7 @@ func loadDiff(item item, request uint64, base bool) tea.Cmd {
 			// staged, and unstaged changes.
 			reads = []func(){
 				func() {
-					unstaged, unstagedTruncated, unstagedErr = gitOutputLimited(item.cwd, maxDiffOutput, "diff", "--no-ext-diff", "--no-color", revision)
+					unstaged, unstagedTruncated, unstagedErr = gitOutputLimited(item.cwd, maxDiffOutput, append(diff, revision)...)
 				},
 				func() { status, statusErr = gitOutput(item.cwd, "diff", "--name-status", revision) },
 				func() { added, removed = diffStatsRange(item.cwd, revision) },
@@ -1489,7 +1566,7 @@ func (m *dashboardModel) requestPreview(item item) tea.Cmd {
 		item.prCheck, item.prFailedChecks = details.prCheck, details.prFailedChecks
 		return loadAgentPreview(item, request)
 	}
-	if item.kind == "thread" {
+	if item.kind == "thread" || item.kind == treeGroupKind {
 		// The view builds the lines from the row, so there is nothing to load.
 		m.preview, m.loading = previewData{request: request, target: item.target, kind: item.kind, title: "History"}, false
 		return nil
@@ -1534,11 +1611,11 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		wasShown := m.previewShown()
-		wasPreviewAtBottom := m.previewOffset == m.previewBottomOffset(m.preview.lines)
+		wasPreviewAtBottom := m.previewOffset == m.previewBottomOffset(m.shownLines())
 		m.width, m.height = msg.Width, msg.Height
 		m.resizeInputs()
 		if wasPreviewAtBottom {
-			m.previewOffset = m.previewBottomOffset(m.preview.lines)
+			m.previewOffset = m.previewBottomOffset(m.shownLines())
 		}
 		if !m.hasRightPanel() {
 			m.panelFocus = panelLeft
@@ -1583,10 +1660,14 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.noticeUntil.IsZero() && !m.now.Before(m.noticeUntil) {
 			m.notice, m.noticeUntil = "", time.Time{}
 		}
-		return m, nextClock(m.active())
+		return m, nextClock(m.active(), m.frameInterval())
 	case previewTickMsg:
 		if !m.active() || m.refreshPaused() || uint64(msg) != m.previewRequest || m.diff {
 			return m, nil
+		}
+		// The list can fill the screen; skip the capture but keep ticking for when rows free up.
+		if m.previewHeight() <= 0 {
+			return m, nextPreviewTick(uint64(msg))
 		}
 		if selected, ok := m.selected(); ok && (selected.kind == "session" || (selected.kind == "tmux-session" && selected.muxSessionID != "")) {
 			cmd := m.requestPreview(selected)
@@ -1648,6 +1729,12 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.lastRefresh[tabThreads] = m.now
+		if m.tab == tabTree {
+			target := m.selectedTarget()
+			m.threads = msg.threads
+			m.restoreSelection(target)
+			return m, nil
+		}
 		if m.tab != tabThreads {
 			m.threads = msg.threads
 			return m, nil
@@ -1672,7 +1759,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.agentsInFlight, m.agentsLoaded, m.agentErr = false, true, msg.err
 		if msg.err == nil {
-			m.lastRefresh[tabAgents] = m.now
+			m.agentsRefreshed = m.now
 		}
 		if msg.err != nil {
 			return m, nil
@@ -1692,11 +1779,16 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		commands := []tea.Cmd{}
-		// Only the Agents tab shows Git details for agents outside the worktree list.
-		if m.tab == tabAgents && m.active() && !m.refreshPaused() && len(m.allAgents) > 0 && !m.agentGitInFlight && time.Since(m.agentGitRefreshed) >= gitRefreshPeriod {
+		// Only the Tree tab shows Git details for agents outside the worktree list.
+		// Git and pull requests load apart, so a slow gh never holds back Git.
+		if m.tab == tabTree && m.active() && !m.refreshPaused() && len(m.allAgents) > 0 && !m.agentGitInFlight && time.Since(m.agentGitRefreshed) >= gitRefreshPeriod {
 			m.agentGitInFlight = true
 			m.agentGitRefreshed = time.Now()
 			commands = append(commands, refreshAgentGit(m.allAgents))
+			if !m.agentPRInFlight {
+				m.agentPRInFlight = true
+				commands = append(commands, refreshAgentPR(m.allAgents))
+			}
 		}
 		if selected, ok := m.selected(); ok && selected.kind == "session" && !m.diff && !m.refreshPaused() {
 			if m.preview.target != selected.target || !m.preview.updated.Equal(selected.updated) {
@@ -1708,52 +1800,10 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(commands...)
 	case agentGitMsg:
 		m.agentGitInFlight = false
-		if m.refreshPaused() {
-			return m, nil
-		}
-		if m.agentGit == nil {
-			m.agentGit = map[string]item{}
-		}
-		if m.gitCache == nil {
-			m.gitCache = map[string]item{}
-		}
-		if m.prCache == nil {
-			m.prCache = map[string]item{}
-		}
-		activePaths := make(map[string]bool, len(m.allAgents))
-		for _, agent := range m.allAgents {
-			activePaths[agent.cwd] = true
-		}
-		selectedAgentUpdated := false
-		selected, hasSelected := m.selected()
-		for _, detail := range msg {
-			if hasSelected && selected.kind == "session" && detail.cwd == selected.cwd {
-				selectedAgentUpdated = true
-			}
-			if !activePaths[detail.cwd] {
-				continue
-			}
-			if !detail.prLoaded {
-				cached := m.agentGit[detail.cwd]
-				if cached.branch == detail.branch {
-					copyPRStatus(&detail, cached)
-				}
-			}
-			m.agentGit[detail.cwd] = detail
-			m.gitCache[detail.cwd] = detail
-			if detail.prLoaded {
-				if detail.prNumber == 0 {
-					delete(m.prCache, detail.cwd)
-				} else {
-					m.prCache[detail.cwd] = detail
-				}
-			}
-		}
-		if selectedAgentUpdated && !m.diff && !m.refreshPaused() {
-			cmd := m.requestPreview(selected)
-			return m, cmd
-		}
-		return m, nil
+		return m.applyAgentGit(msg)
+	case agentPRMsg:
+		m.agentPRInFlight = false
+		return m.applyAgentGit(agentGitMsg(msg))
 	case worktreeDataMsg:
 		if msg.generation != m.worktreeGeneration {
 			return m, nil
@@ -1765,7 +1815,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.stage == worktreeListStage {
 			m.worktreesLoaded, m.worktreeErr = true, msg.err
 			if msg.err == nil {
-				m.lastRefresh[tabWorktrees] = m.now
+				m.worktreesRefreshed = m.now
 			}
 			if msg.err != nil {
 				m.worktreesInFlight = false
@@ -1787,15 +1837,17 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.worktrees = mergeWorktreeData(m.worktrees, cached, worktreePRStage)
-			m.restoreSelection(target)
+			// Tree rows depend on which worktree hosts each agent.
 			attachAgentsToWorktrees(m.worktrees, m.allAgents)
+			m.restoreSelection(target)
 			if !m.active() || m.refreshPaused() {
 				m.worktreesInFlight = false
 				return m, nil
 			}
 			m.worktreePending = 2
 			detailed := m.worktreesNeedingDetails(msg.worktrees)
-			if m.tab == tabWorktrees && time.Since(m.worktreeFullRefreshed) < worktreeFullRefreshPeriod {
+			listsAll := m.tab == tabTree
+			if listsAll && time.Since(m.worktreeFullRefreshed) < worktreeFullRefreshPeriod {
 				// Between full refreshes, only rows likely to change refresh every
 				// cycle: the selected row, rows with an agent, and rows never loaded.
 				selected := m.selectedTarget()
@@ -1807,7 +1859,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					_, cached := m.gitCache[worktree.cwd]
 					return cached && worktree.target != selected && !hosting[worktree.target]
 				})
-			} else if m.tab == tabWorktrees && time.Since(m.worktreeGitRefreshed) >= gitRefreshPeriod {
+			} else if listsAll && time.Since(m.worktreeGitRefreshed) >= gitRefreshPeriod {
 				m.worktreeFullRefreshed = time.Now()
 			}
 			commands := []tea.Cmd{
@@ -1884,15 +1936,15 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.diff && msg.request == m.previewRequest {
 			if selected, ok := m.selected(); ok && (msg.kind == "" || selected.kind == msg.kind) && selected.target == msg.target {
 				reset := m.preview.target != msg.target
-				wasAtBottom := m.previewOffset == m.previewBottomOffset(m.preview.lines)
+				wasAtBottom := m.previewOffset == m.previewBottomOffset(m.shownLines())
 				m.preview = previewData(msg)
 				if reset {
 					m.previewOffset, m.rightOffset, m.xOffset = 0, 0, 0
 				}
 				if msg.followBottom && (reset || wasAtBottom) {
-					m.previewOffset = m.previewBottomOffset(msg.lines)
+					m.previewOffset = m.previewBottomOffset(m.shownLines())
 				} else {
-					m.previewOffset = m.clampPreviewOffset(m.previewOffset, msg.lines)
+					m.previewOffset = m.clampPreviewOffset(m.previewOffset, m.shownLines())
 				}
 				m.loading = false
 				if selected.kind == "session" || (selected.kind == "tmux-session" && selected.muxSessionID != "") {
@@ -2032,7 +2084,10 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil && msg.notice != "" {
 			m.setNotice(msg.notice)
 		}
-		if msg.action == actionMarkAgentSeen {
+		if msg.action == actionReviewComment && msg.err == nil {
+			m.reviewComments = nil
+		}
+		if msg.action == actionMarkAgentSeen || msg.action == actionQuickPrompt || msg.action == actionCopy || msg.action == actionReviewComment {
 			cmd := m.resumeRefreshes()
 			return m, cmd
 		}
@@ -2094,7 +2149,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.preview, m.loading = previewData{}, false
 		return m, command
 	}
-	if m.action == actionAddWorktree || m.action == actionAgentPrompt || m.action == actionAgentBranch {
+	if m.action == actionAddWorktree || m.action == actionAgentPrompt || m.action == actionAgentBranch || m.action == actionQuickPrompt || m.action == actionReviewComment || m.action == actionPalette {
 		var command tea.Cmd
 		m.actionTextInput, command = m.actionTextInput.Update(msg)
 		return m, command
@@ -2139,10 +2194,10 @@ func (m dashboardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		} else if m.previewShown() && m.wideLayout() && msg.X >= m.wideTableWidth() {
 			m.focusPanelAt(msg.X)
 			m.scrollFocusedPanel(delta)
-		} else if m.previewShown() && msg.Y >= 2+m.tableHeight() {
+		} else if m.previewShown() && msg.Y >= 1+m.tableHeight() {
 			m.focusPanelAt(msg.X)
 			m.scrollFocusedPanel(delta)
-		} else if msg.Y < 2+m.tableHeight() {
+		} else if msg.Y < 1+m.tableHeight() {
 			m.move(delta)
 			if selected, ok := m.selected(); ok {
 				cmd := m.requestPreview(selected)
@@ -2162,7 +2217,7 @@ func (m dashboardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.focusPanelAt(msg.X)
 		return m, nil
 	}
-	if msg.Y >= 2+m.tableHeight() {
+	if msg.Y >= 1+m.tableHeight() {
 		if m.previewShown() {
 			m.focusPanelAt(msg.X)
 		}
@@ -2176,12 +2231,15 @@ func (m dashboardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	row := msg.Y - 3
-	if row < 0 || row >= max(0, m.tableHeight()-1) {
+	row := msg.Y - 1
+	if row < 0 || row >= m.tableHeight() {
 		return m, nil
 	}
 	rows := m.rows()
 	index := m.visibleRowStart() + row
+	if m.tab == tabTree {
+		index = m.treeRowAt(msg.X, row)
+	}
 	if index < 0 || index >= len(rows) {
 		return m, nil
 	}
@@ -2257,7 +2315,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.livePreviewPaused() && (key == "G" || key == "end") {
 		m.clearActionError()
-		m.previewOffset = m.previewBottomOffset(m.preview.lines)
+		m.previewOffset = m.previewBottomOffset(m.shownLines())
 		m.previewFocused = true
 		return m, nil
 	}
@@ -2341,9 +2399,9 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.filter {
 		switch key {
 		case "shift+tab":
-			return m.switchTab((m.tab - 1 + tabCount) % tabCount)
+			return m.switchTab(stepTab(m.tab, -1))
 		case "tab":
-			return m.switchTab((m.tab + 1) % tabCount)
+			return m.switchTab(stepTab(m.tab, 1))
 		case "enter":
 			if m.searchFirst() {
 				return m.executeAction(menuOpen)
@@ -2409,6 +2467,9 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.diff && m.reviewPick {
+		return m.handleReviewPickKey(key)
+	}
 	if m.diff {
 		switch key {
 		case "esc", "q":
@@ -2450,12 +2511,21 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "]", "[":
 			m.panelFocus = panelLeft
 			m.diffOff = m.clampDiffOffset(diffFileOffset(m.preview.lines, m.diffOff, key == "]"), m.preview.lines)
+		case "c":
+			m.beginReviewPick()
+		case "C":
+			return m.sendReview()
 		}
 		return m, nil
 	}
 
+	if m.tab == tabTree {
+		if model, cmd, handled := m.handleTreeKey(key); handled {
+			return model, cmd
+		}
+	}
 	for _, entry := range m.actionMenuEntries() {
-		if entry.key == key {
+		if entry.key == key && !entry.menuOnly {
 			return m.executeAction(entry.action)
 		}
 	}
@@ -2478,7 +2548,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, command
 	}
 	if key == "+" || key == "=" || key == "-" || key == "_" {
-		if !m.previewEnabled[m.tab] {
+		if !m.previewShown() {
 			return m, nil
 		}
 		delta := previewSizeStep
@@ -2517,58 +2587,16 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "tab":
 		m.clearActionError()
-		return m.switchTab((m.tab + 1) % tabCount)
+		return m.switchTab(stepTab(m.tab, 1))
 	case "shift+tab":
 		m.clearActionError()
-		return m.switchTab((m.tab - 1 + tabCount) % tabCount)
-	case "t":
-		m.clearActionError()
-		cmd := m.openThemePicker()
-		return m, cmd
-	case "v":
-		m.clearActionError()
-		cmd := m.togglePreview()
-		return m, cmd
+		return m.switchTab(stepTab(m.tab, -1))
 	case "ctrl+f":
 		if m.tab == tabSessions {
 			m.clearActionError()
 			cmd := m.cycleSessionFilter()
 			return m, cmd
 		}
-	case "s":
-		if m.tab == tabWorktrees {
-			m.clearActionError()
-			m.worktreeScopeAll = !m.worktreeScopeAll
-			m.setNotice("Worktrees: " + map[bool]string{true: "All repos", false: "This repo"}[m.worktreeScopeAll])
-			if !m.worktreeScopeAll {
-				// Drop other repositories now; a failed listing keeps the last rows.
-				target := m.selectedTarget()
-				m.worktrees = slices.DeleteFunc(slices.Clone(m.worktrees), func(worktree item) bool { return worktree.repo != m.cwd })
-				m.restoreSelection(target)
-			}
-			// Replace any list still loading for the other scope.
-			m.worktreeGitRefreshed, m.worktreeFullRefreshed = time.Time{}, time.Time{}
-			m.worktreesInFlight = true
-			m.worktreeGeneration++
-			return m, m.refreshWorktrees()
-		}
-		if m.tab != tabAgents {
-			return m, nil
-		}
-		m.clearActionError()
-		target := m.selectedTarget()
-		m.scope = m.scope.toggle()
-		m.err = saveScopeMode(m.scope)
-		if m.err == nil {
-			m.setNotice("Scope: " + m.scope.displayLabel())
-		}
-		m.applyAgentScope()
-		m.restoreSelection(target)
-		if selected, ok := m.selected(); ok {
-			cmd := m.requestPreview(selected)
-			return m, cmd
-		}
-		m.preview, m.loading = previewData{}, false
 	case "/":
 		m.clearActionError()
 		m.filter = true
@@ -2680,6 +2708,9 @@ func (m dashboardModel) handleActionMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd)
 
 func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if m.action == actionPalette {
+		return m.handlePaletteKey(msg)
+	}
 	switch m.action {
 	case actionAgentNaming:
 		if key == "esc" {
@@ -2693,6 +2724,8 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cloneStopping = true
 		}
 		return m, nil
+	case actionQuickPrompt, actionCopy, actionReviewComment:
+		return m.handleAgentActionKey(msg)
 	case actionAgentPrompt, actionAgentBranch:
 		switch key {
 		case "esc":
@@ -2841,22 +2874,12 @@ func (m dashboardModel) confirming() bool {
 	}
 }
 
-// worktreesNeedingDetails limits Git and PR refreshes to rows the current tab
-// shows: every worktree on Worktrees, worktrees with an agent on Agents, and
-// none on Sessions. Git status is the dashboard's most expensive work.
+// worktreesNeedingDetails limits Git and PR refreshes, the costliest work, to Tree.
 func (m dashboardModel) worktreesNeedingDetails(worktrees []item) []item {
-	switch m.tab {
-	case tabWorktrees:
+	if m.tab == tabTree {
 		return worktrees
-	case tabAgents:
-		hosting := make(map[string]bool, len(m.worktrees))
-		for _, worktree := range m.worktrees {
-			hosting[worktree.target] = len(worktree.agents) > 0
-		}
-		return slices.DeleteFunc(slices.Clone(worktrees), func(worktree item) bool { return !hosting[worktree.target] })
-	default:
-		return nil
 	}
+	return nil
 }
 
 func (m dashboardModel) switchTab(tab int) (tea.Model, tea.Cmd) {
@@ -2871,10 +2894,10 @@ func (m dashboardModel) switchTab(tab int) (tea.Model, tea.Cmd) {
 		m.worktreeGeneration++
 		refresh = m.refreshWorktrees()
 	}
-	if tab == tabThreads && !m.threadsInFlight && !m.refreshPaused() {
+	if (tab == tabThreads || tab == tabTree) && !m.threadsInFlight && !m.refreshPaused() {
 		m.threadsInFlight = true
 		m.threadGeneration++
-		refresh = refreshThreads(m.threadGeneration)
+		refresh = tea.Batch(refresh, refreshThreads(m.threadGeneration))
 	}
 	m.queries[m.tab], m.tabTargets[m.tab] = m.query, m.selectedTarget()
 	m.filterInputs[m.tab].Blur()
@@ -2896,7 +2919,7 @@ func clampLineOffset(offset int, lines []string, visible int) int {
 	return max(0, min(offset, max(0, len(lines)-max(1, visible))))
 }
 
-func (m dashboardModel) previewVisibleHeight() int { return max(1, m.previewHeight()-2) }
+func (m dashboardModel) previewVisibleHeight() int { return max(1, m.previewHeight()-2) } // title and meta lines
 func (m dashboardModel) diffVisibleHeight() int    { return max(1, m.height-3) }
 func (m dashboardModel) clampPreviewOffset(offset int, lines []string) int {
 	return clampLineOffset(offset, lines, m.previewVisibleHeight())
@@ -2906,7 +2929,7 @@ func (m dashboardModel) previewBottomOffset(lines []string) int {
 }
 
 func (m dashboardModel) livePreviewPaused() bool {
-	if !m.preview.followBottom || m.preview.target == "" || m.previewOffset == m.previewBottomOffset(m.preview.lines) {
+	if !m.preview.followBottom || m.preview.target == "" || m.previewOffset == m.previewBottomOffset(m.shownLines()) {
 		return false
 	}
 	selected, ok := m.selected()
@@ -2935,7 +2958,7 @@ func (m dashboardModel) hasRightPanel() bool {
 		rightWidth := max(24, m.width/4)
 		return rightWidth < m.width-20
 	}
-	return m.tab == tabWorktrees && m.preview.rightTitle != "" && m.previewRenderWidth() >= 60
+	return false
 }
 
 func (m *dashboardModel) focusPanelAt(x int) {
@@ -2971,7 +2994,13 @@ func (m *dashboardModel) scrollFocusedPanel(delta int) {
 		m.diffOff = m.clampDiffOffset(m.diffOff+delta, m.preview.lines)
 		return
 	}
-	m.previewOffset = m.clampPreviewOffset(m.previewOffset+delta, m.preview.lines)
+	m.previewOffset = m.clampPreviewOffset(m.previewOffset+delta, m.shownLines())
+}
+
+// shownLines is the selected row's preview as drawn, the bounds for scrolling it.
+func (m dashboardModel) shownLines() []string {
+	selected, _ := m.selected()
+	return shownPreviewLines(selected, m.preview)
 }
 
 func (m dashboardModel) helpHeight() int { return max(1, m.height-3) }
@@ -2990,40 +3019,33 @@ type helpSection struct {
 
 func helpSections() []helpSection {
 	return []helpSection{
-		{"Agents tab", tabAgents, []helpRow{
-			{"Enter, o", "Open the agent's pane"},
-			{"A", "New agent from a prompt"},
-			{"d", "Show the worktree diff"},
-			{"p", "Open the pull request"},
-			{"m", "Mark a finished agent seen"},
-			{"r", "Close the agent (asks first)"},
-			{"s", "Show all agents or this session's"},
-			{"@s:w", "In another tmux session; Enter switches"},
-		}},
-		{"Worktrees tab", tabWorktrees, []helpRow{
-			{"Enter, o", "Open the worktree in tmux"},
-			{"a", "Add a worktree"},
-			{"A", "New agent from a prompt"},
-			{"d", "Show the diff"},
-			{"p", "Open the pull request"},
-			{"b/m", "Rebase onto / merge into default"},
-			{"x", "Clean up a stale record"},
-			{"X", "Remove merged worktrees (asks first)"},
-			{"r", "Remove the worktree (asks first)"},
-			{"s", "Show this repo or all repos"},
+		{"Tree tab", tabTree, []helpRow{
+			{"Enter", "Jump to the agent, or open the worktree"},
+			{"1–9", "Jump to the agent with that number"},
+			{"n / N", "Next / previous agent that needs you"},
+			{"h/l, ←/→", "Fold / unfold the project; z: every project"},
+			{"f, Esc", "Cycle the agent filter / clear it"},
+			{"b", "Switch between list and board"},
+			{"p", "Peek: a taller preview of the row"},
+			{"i, y, u", "Reply, copy, or mark a finished agent seen"},
+			{"d, x", "Diff; close the agent or remove the worktree"},
+			{"c, a", "New agent from a prompt / add a worktree"},
+			{"Space", "Actions: shell, PR, history, sync, rebase"},
+			{"v", "View: board, rows, preview, scope, theme"},
+			{":", "Command palette: every action by name"},
 		}},
 		{"Sessions tab", tabSessions, []helpRow{
 			{"type", "Search (every letter except O, P)"},
-			{"Enter", "Open the selected session; clone a remote one first"},
+			{"Enter", "Open the session; clone a remote one first"},
 			{"Esc", "Clear the search"},
 			{"Ctrl+j/k", "Move down / up (or Ctrl+n/p)"},
 			{"Home/End", "First / last session"},
-			{"O", "Open the selected session, or clone a remote one"},
+			{"O", "Open the session, or clone a remote one"},
 			{"P", "Switch to the previous session"},
 			{"Ctrl+r", "Kill the session (asks first)"},
 			{"Ctrl+f", "Cycle the source filter"},
 			{"Ctrl+g", "Grouped or recent order"},
-			{"icons", dashboardIcon(" live   configured   discovered   remote", "L live  C configured  R discovered  + remote")},
+			{"icons", dashboardIcon("\uebc8 live  \ue615 configured  \uea62 discovered  \uf0ed remote", "L live  C configured  R discovered  + remote")},
 		}},
 		{"History tab", tabThreads, []helpRow{
 			{"type", "Search text; @name lists one project"},
@@ -3032,39 +3054,27 @@ func helpSections() []helpSection {
 			{"Ctrl+f/a/g", "Filter / project scope / search order"},
 		}},
 		{"Everywhere", tabCount, []helpRow{
-			{"j/k, ↓/↑", "Move down / up (Agents, Worktrees)"},
+			{"j/k, ↓/↑", "Move down / up (Tree)"},
 			{"g/G, Home/End", "First / last row"},
-			{"1–9", "Open row by number"},
-			{"n", "Open the next agent that needs you"},
-			{"f", "Fetch from the remote (Agents, Worktrees)"},
-			{"Space", "Actions for the selected row"},
 			{"Tab/Shift+Tab", "Next / previous tab"},
-			{"/", "Fuzzy-filter rows (Agents, Worktrees)"},
-			{"t", "Choose a theme"},
+			{"/", "Fuzzy-filter rows (Tree)"},
 			{"Enter/Esc", "Confirm / cancel a prompt"},
 			{"?", "Toggle this help"},
 			{"q, Ctrl+c", "Quit"},
 		}},
 		{"Preview and diff", tabCount, []helpRow{
-			{"v, Ctrl+t", "Show or hide the preview (Sessions: Ctrl+t)"},
+			{"Ctrl+t", "Show or hide the preview, and save it"},
 			{"+/-", "Grow / shrink the preview"},
-			{"Shift+←/→", "Focus the left / right panel"},
 			{"PgUp/PgDn", "Page up / down"},
 			{"Ctrl+u/d", "Half page up / down"},
-			{"g/G, Home/End", "Top / bottom"},
 			{"G, End", "Resume a paused live preview"},
-			{"h/l, ←/→", "Pan long lines left / right"},
-			{"b, [ / ]", "Diff: whole branch or WIP; previous / next file"},
-		}},
-		{"Theme picker", tabCount, []helpRow{
-			{"type", "Filter themes"},
-			{"j/k", "Preview the next / previous theme"},
-			{"Enter/Esc", "Apply / restore"},
+			{"b, [ / ]", "Diff: branch or WIP; previous / next file"},
+			{"c, C", "Diff: comment a line; send the comments"},
 		}},
 		{"Mouse", tabCount, []helpRow{
 			{"click", "Select a row, or run a menu action"},
 			{"double-click", "Open a row"},
-			{"wheel", "Scroll the table, preview, or help"},
+			{"wheel", "Scroll the list, preview, or help"},
 		}},
 	}
 }
@@ -3123,6 +3133,10 @@ func (m dashboardModel) helpLines() []string {
 			lines[index] += right[index]
 		}
 	}
+	// The gap after the last section is not content to scroll to.
+	if last := len(lines) - 1; last >= 0 && strings.TrimSpace(lines[last]) == "" {
+		lines = lines[:last]
+	}
 	return lines
 }
 
@@ -3139,7 +3153,12 @@ func (m dashboardModel) clampX(offset int) int {
 		leftWidth = min(40, width/2)
 		rightWidth = width - leftWidth
 	}
-	maxOffset := max(0, longestLineWidth(m.preview.lines)-max(1, leftWidth-2)+1)
+	// The side preview spends a third column on its border.
+	gutter := 2
+	if m.wideLayout() && rightWidth == 0 {
+		gutter = 3
+	}
+	maxOffset := max(0, longestLineWidth(m.preview.lines)-max(1, leftWidth-gutter)+1)
 	if rightWidth > 0 {
 		maxOffset = max(maxOffset, max(0, longestLineWidth(m.preview.rightLines)-max(1, rightWidth-2)+1))
 	}
@@ -3164,13 +3183,21 @@ func (m *dashboardModel) move(delta int) {
 	m.previewOffset, m.rightOffset, m.xOffset, m.panelFocus, m.previewFocused = 0, 0, 0, panelLeft, false
 }
 
+// rows is the current tab's visible rows. Within one View call they come from
+// frameRows: a frame asks for them several times, and Sessions and History
+// filter and sort hundreds of rows each time.
 func (m dashboardModel) rows() []item {
+	if m.frameRows != nil {
+		return *m.frameRows
+	}
+	return m.computeRows()
+}
+
+func (m dashboardModel) computeRows() []item {
 	var rows []item
 	switch m.tab {
-	case tabAgents:
-		rows = m.agents
-	case tabWorktrees:
-		rows = m.worktrees
+	case tabTree:
+		return m.treeRows()
 	case tabThreads:
 		return m.threadRows()
 	case tabSessions:
@@ -3211,9 +3238,6 @@ func (m dashboardModel) rows() []item {
 		switch m.tab {
 		case tabSessions:
 			targets[index] = item.title + " " + compactHome(item.cwd) + " " + item.cwd
-		case tabAgents:
-			// Match the Title tag too, so /@labs and /labs:4 find what the row shows.
-			targets[index] = item.title + " " + item.cwd + " " + item.branch + " " + item.sessionTitle + " @" + item.muxSessionName + ":" + item.muxWindowIndex
 		default:
 			targets[index] = item.title + " " + item.cwd + " " + item.branch + " " + item.sessionTitle
 		}
@@ -3224,10 +3248,14 @@ func (m dashboardModel) rows() []item {
 		filtered = append(filtered, rows[match.Index])
 	}
 	if m.tab == tabSessions {
+		// Tiers are worked out once per row, not in every comparison.
 		query := strings.ToLower(m.query)
-		slices.SortStableFunc(filtered, func(a, b item) int {
-			return cmp.Compare(sessionSearchTier(a, query), sessionSearchTier(b, query))
-		})
+		tiered := make([][]item, 4)
+		for _, row := range filtered {
+			tier := sessionSearchTier(row, query)
+			tiered[tier] = append(tiered[tier], row)
+		}
+		return slices.Concat(tiered...)
 	}
 	return filtered
 }
@@ -3337,7 +3365,12 @@ func (m *dashboardModel) assignAgentSlots() {
 // keep a stable order and number by position, as agent rows do until the first
 // agent refresh assigns their numbers.
 func (m dashboardModel) jumpNumber(row item, index int) int {
-	if m.tab == tabAgents && m.agentSlots != nil {
+	// On the Tree tab only agents carry a number: other rows move as folds open
+	// and close, and the board has no room for one.
+	if m.tab == tabTree {
+		if row.kind != "session" || m.treeBoard {
+			return 0
+		}
 		return m.agentSlots[row.target]
 	}
 	if index < 9 {
@@ -3417,43 +3450,117 @@ func mergeWorktreeData(current, incoming []item, stage worktreeStage) []item {
 	return current
 }
 
+// applyAgentGit stores agent Git details. Details without pull requests keep
+// the PR already known for the same branch, so the Git-only and the PR lookups
+// can land in either order.
+func (m dashboardModel) applyAgentGit(msg agentGitMsg) (tea.Model, tea.Cmd) {
+	if m.refreshPaused() {
+		return m, nil
+	}
+	if m.agentGit == nil {
+		m.agentGit = map[string]item{}
+	}
+	if m.gitCache == nil {
+		m.gitCache = map[string]item{}
+	}
+	if m.prCache == nil {
+		m.prCache = map[string]item{}
+	}
+	activePaths := make(map[string]bool, len(m.allAgents))
+	for _, agent := range m.allAgents {
+		activePaths[agent.cwd] = true
+	}
+	selectedAgentUpdated := false
+	selected, hasSelected := m.selected()
+	for _, detail := range msg {
+		if hasSelected && selected.kind == "session" && detail.cwd == selected.cwd {
+			selectedAgentUpdated = true
+		}
+		if !activePaths[detail.cwd] {
+			continue
+		}
+		if !detail.prLoaded {
+			cached := m.agentGit[detail.cwd]
+			if cached.branch == detail.branch {
+				copyPRStatus(&detail, cached)
+			}
+		}
+		m.agentGit[detail.cwd] = detail
+		m.gitCache[detail.cwd] = detail
+		if detail.prLoaded {
+			if detail.prNumber == 0 {
+				delete(m.prCache, detail.cwd)
+			} else {
+				m.prCache[detail.cwd] = detail
+			}
+		}
+	}
+	if selectedAgentUpdated && !m.diff {
+		cmd := m.requestPreview(selected)
+		return m, cmd
+	}
+	return m, nil
+}
+
 func copyPRStatus(dst *item, src item) {
 	dst.prNumber, dst.prState, dst.prDraft, dst.prCheck, dst.prFailedChecks, dst.prURL, dst.prLoaded = src.prNumber, src.prState, src.prDraft, src.prCheck, src.prFailedChecks, src.prURL, src.prLoaded
 }
 
-func (m dashboardModel) contentHeight() int { return max(0, m.height-3) }
+// contentHeight is the rows between the header band and the status bar.
+func (m dashboardModel) contentHeight() int { return max(0, m.height-2) }
 
-func (m dashboardModel) previewShown() bool {
-	return m.themePicker || m.actionMenu || m.action != actionNone || ((m.previewOverride[m.tab] == 1 || (m.previewOverride[m.tab] != -1 && m.previewEnabled[m.tab])) && (m.width >= 60 || m.previewOverride[m.tab] == 1))
+// previewPinned is the tab's saved preview setting, or its toggle this run.
+func (m dashboardModel) previewPinned() bool {
+	return (m.previewOverride[m.tab] == 1 || (m.previewOverride[m.tab] != -1 && m.previewEnabled[m.tab])) && (m.width >= 60 || m.previewOverride[m.tab] == 1)
 }
 
+// sheetForced reports content that needs the preview area: a prompt, the
+// theme picker, or a peek.
+func (m dashboardModel) sheetForced() bool {
+	return m.themePicker || m.prompting() || (m.peek && m.tab == tabTree)
+}
+
+func (m dashboardModel) previewShown() bool { return m.sheetForced() || m.previewPinned() }
+
+// wideLayout puts the preview beside the list from 160 columns.
 func (m dashboardModel) wideLayout() bool {
-	return !m.diff && !m.help && !m.themePicker && !m.actionMenu && m.width >= 140 && m.previewShown()
+	return !m.diff && !m.help && m.width >= 160 && m.previewShown()
 }
 
-func (m dashboardModel) actionSidebar() bool { return m.actionMenu && m.width >= 100 }
+// listWidth is the list's share of the width: 55% beside a preview.
+func (m dashboardModel) listWidth() int {
+	if m.wideLayout() {
+		return m.width * 55 / 100
+	}
+	return m.width
+}
 
-func (m dashboardModel) actionSidebarWidth() int { return min(42, max(32, m.width/3)) }
+func (m dashboardModel) wideTableWidth() int { return m.listWidth() }
 
-func (m dashboardModel) wideTableWidth() int { return max(60, m.width*11/20) }
-
+// tableHeight is the rows the list gets. On the Tree tab a pinned preview takes
+// only rows the list does not use, from treeSpareMinimum up, so it never pushes
+// rows away; a prompt, the theme picker, or a peek takes a sheet.
 func (m dashboardModel) tableHeight() int {
 	content := m.contentHeight()
-	if m.actionSidebar() {
-		return content + 1
-	}
-	if !m.previewShown() || m.wideLayout() {
+	switch {
+	case m.wideLayout() || !m.previewShown():
+		return content
+	case m.sheetForced():
+		need := content * m.previewSize / 100
+		if m.prompting() {
+			need = max(need, len(m.promptLines(false))+1)
+		}
+		return max(2, content-min(content-2, need))
+	case m.tab == tabTree:
+		if lines := m.treeLines(); !m.treeBoard && len(m.rows()) > 0 && content-lines-1 > treeSpareMinimum {
+			return lines + 1
+		}
 		return content
 	}
 	return max(2, min(content-3, content*(100-m.previewSize)/100))
 }
+
 func (m dashboardModel) previewHeight() int {
-	if !m.previewShown() {
-		return 0
-	}
-	if m.actionSidebar() {
-		return m.contentHeight() + 1
-	}
 	if m.wideLayout() {
 		return m.contentHeight()
 	}
@@ -3463,7 +3570,7 @@ func (m dashboardModel) previewHeight() int {
 func (m *dashboardModel) resizePreview(delta int) {
 	m.previewSize = max(minPreviewSize, min(maxPreviewSize, m.previewSize+delta))
 	m.err = savePreviewSize(m.previewSize)
-	m.previewOffset = m.clampPreviewOffset(m.previewOffset, m.preview.lines)
+	m.previewOffset = m.clampPreviewOffset(m.previewOffset, m.shownLines())
 	m.diffOff = m.clampDiffOffset(m.diffOff, m.preview.lines)
 	if m.diff {
 		m.rightOffset = m.clampDiffOffset(m.rightOffset, m.preview.rightLines)
@@ -3473,7 +3580,10 @@ func (m *dashboardModel) resizePreview(delta int) {
 }
 
 func (m dashboardModel) visibleRowStart() int {
-	visible := max(0, m.tableHeight()-1)
+	if m.tab == tabTree {
+		return m.treeRowStart()
+	}
+	visible := max(0, m.tableHeight())
 	if visible > 0 && m.index >= visible {
 		return m.index - visible + 1
 	}
@@ -3544,7 +3654,7 @@ func (m dashboardModel) threadRows() []item {
 	exact := make([]bool, len(projects))
 	if len(projects) > 0 {
 		for _, thread := range eligible {
-			if index := slices.Index(projects, strings.ToLower(agentProject(thread))); index >= 0 {
+			if index := slices.Index(projects, strings.ToLower(threadProject(thread))); index >= 0 {
 				exact[index] = true
 			}
 		}
@@ -3553,7 +3663,7 @@ func (m dashboardModel) threadRows() []item {
 	titled := 0
 	for _, thread := range eligible {
 		if len(projects) > 0 {
-			project := strings.ToLower(agentProject(thread))
+			project := strings.ToLower(threadProject(thread))
 			if slices.ContainsFunc(projects, func(name string) bool {
 				return project != name && (exact[slices.Index(projects, name)] || !strings.Contains(project, name))
 			}) {
@@ -3564,7 +3674,10 @@ func (m dashboardModel) threadRows() []item {
 			rows = append(rows, thread)
 			continue
 		}
-		search, title := thread.thread.search, strings.ToLower(thread.title)
+		search, title := thread.thread.search, thread.thread.searchTitle
+		if title == "" {
+			title = strings.ToLower(thread.title)
+		}
 		inTitle := true
 		matched := !slices.ContainsFunc(words, func(word string) bool {
 			inTitle = inTitle && strings.Contains(title, word)

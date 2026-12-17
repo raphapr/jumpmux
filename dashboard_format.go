@@ -247,10 +247,6 @@ func prText(item item, now time.Time) string {
 	return statusSpansText(prStatusSpans(item, now))
 }
 
-func prCell(item item, width int, now time.Time, background *lipgloss.AdaptiveColor) string {
-	return statusSpansCell(prStatusSpans(item, now), width, background)
-}
-
 func compactPRText(item item, now time.Time) string {
 	return statusSpansText(compactPRStatusSpans(item, now))
 }
@@ -363,10 +359,6 @@ func gitStatusText(item item, now time.Time) string {
 	return statusSpansText(gitStatusSpans(item, now, false))
 }
 
-func gitStatusCell(item item, width int, now time.Time, background *lipgloss.AdaptiveColor) string {
-	return statusSpansCell(gitStatusSpans(item, now, false), width, background)
-}
-
 func compactGitStatusText(item item, now time.Time) string {
 	return statusSpansText(gitStatusSpans(item, now, true))
 }
@@ -382,13 +374,6 @@ func gitStatusView(item item) string {
 		parts[index] = span.style.Render(span.text)
 	}
 	return strings.Join(parts, " ")
-}
-
-func muxCell(item item, width int, background *lipgloss.AdaptiveColor) string {
-	if item.muxWindowID == "" {
-		return renderCell(mutedStyle, "-", width, background)
-	}
-	return renderCell(mutedStyle, "●", width, background)
 }
 
 func muxView(item item) string {
@@ -456,12 +441,6 @@ func agentIdle(agent item) bool {
 // has no mark, which also tells it apart without color.
 func agentStatusText(agent item, now time.Time) string {
 	return agentStatus(agent, now, func() string { return spinnerFrame(now) })
-}
-
-// agentStatusWidth measures the status without drawing a spinner, which would
-// keep the clock on its fast rate for a cell that may not be on screen.
-func agentStatusWidth(agent item, now time.Time) int {
-	return ansi.StringWidth(agentStatus(agent, now, func() string { return "⠋" }))
 }
 
 func agentStatus(agent item, now time.Time, frame func() string) string {
@@ -546,19 +525,6 @@ func agentSummaryCell(item item, width int, now time.Time, background *lipgloss.
 	return padANSIBackground(value, width, background)
 }
 
-// sessionAgentsCell shows the status of the session's agent that most needs
-// attention, and "+N" for the others.
-func sessionAgentsCell(agents []item, width int, now time.Time, background *lipgloss.AdaptiveColor) string {
-	if len(agents) == 0 {
-		return renderCell(mutedStyle, "-", width, background)
-	}
-	value := withBackground(statusStyle(agents[0], now), background).Render(statusText(agents[0], now))
-	if extra := len(agents) - 1; extra > 0 {
-		value += paint(withBackground(mutedStyle, background), fmt.Sprintf(" +%d", extra))
-	}
-	return padANSIBackground(value, width, background)
-}
-
 func agentSummary(item item, now time.Time) string {
 	if item.sessionTitle == "" {
 		return mutedStyle.Render("-")
@@ -575,16 +541,27 @@ func reducedMotion() bool { return os.Getenv("JUMPMUX_REDUCED_MOTION") == "1" }
 // spinnerDrawn tells the clock that the screen animates; see nextClock.
 var spinnerDrawn atomic.Bool
 
+// frameStep is the frame length of the view being drawn; View sets it.
+var frameStep atomic.Int64
+
+func init() { frameStep.Store(int64(clockInterval)) }
+
+// animationFrame picks one of count frames for now, so every redraw tick,
+// one frameStep apart, shows the next frame and none is skipped.
+func animationFrame(now time.Time, count int) int {
+	spinnerDrawn.Store(true)
+	index := int(now.UnixNano()/frameStep.Load()) % count
+	if index < 0 {
+		index += count
+	}
+	return index
+}
+
 func spinnerFrame(now time.Time) string {
 	if reducedMotion() {
 		return "·"
 	}
-	spinnerDrawn.Store(true)
-	index := int(now.UnixNano()/int64(clockInterval)) % len(spinnerFrames)
-	if index < 0 {
-		index += len(spinnerFrames)
-	}
-	return spinnerFrames[index]
+	return spinnerFrames[animationFrame(now, len(spinnerFrames))]
 }
 
 func colorDiff(line string) string {

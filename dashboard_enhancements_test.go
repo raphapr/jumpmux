@@ -17,17 +17,17 @@ func TestLivePreviewFeedbackResumesFollowing(t *testing.T) {
 	model.agents = []item{{kind: "session", target: "%1", cwd: "/repo"}}
 	model.preview = previewData{target: "%1", kind: "session", followBottom: true, lines: make([]string, 30)}
 	model.previewOffset = model.previewBottomOffset(model.preview.lines)
-	if title := model.previewTitle(model.agents[0], "Preview"); strings.Contains(title, "FOLLOW") || strings.Contains(title, "PAUSED") {
-		t.Fatalf("following preview title is noisy: %q", title)
+	if label := model.previewFollowLabel(); label != "" {
+		t.Fatalf("following preview label is noisy: %q", label)
 	}
 	model.scrollFocusedPanel(-1)
-	if title := model.previewTitle(model.agents[0], "Preview"); !strings.Contains(title, "PAUSED") || !strings.Contains(title, "/30") {
-		t.Fatalf("paused preview title = %q", title)
+	if label := model.previewFollowLabel(); !strings.Contains(label, "PAUSED") || !strings.Contains(label, "/30") || !strings.Contains(ansi.Strip(model.View()), label) {
+		t.Fatalf("paused preview label = %q\n%s", label, ansi.Strip(model.View()))
 	}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
 	model = updated.(dashboardModel)
-	if model.previewOffset != model.previewBottomOffset(model.preview.lines) || strings.Contains(model.previewTitle(model.agents[0], "Preview"), "PAUSED") {
-		t.Fatalf("G did not resume following: %#v", model.preview)
+	if model.previewOffset != model.previewBottomOffset(model.preview.lines) || model.previewFollowLabel() != "" {
+		t.Fatalf("G did not resume following: offset %d", model.previewOffset)
 	}
 	model.scrollFocusedPanel(-1)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnd})
@@ -37,10 +37,10 @@ func TestLivePreviewFeedbackResumesFollowing(t *testing.T) {
 }
 
 func TestSessionsUseSourceActivityLastAndRecentOrder(t *testing.T) {
-	defer func() { nerdFontEnabled = true }()
+	defer func() { glyphMode = glyphsUnicode }()
 	now := time.Now()
 	model := newDashboard("/repo")
-	nerdFontEnabled = false
+	glyphMode = glyphsASCII
 	model.tab, model.width, model.height = tabSessions, 100, 20
 	model.sessions = []item{
 		{kind: "tmux-session", target: "configured", title: "configured", sessionSource: "config", lastAttached: now.Add(-time.Hour)},
@@ -52,8 +52,8 @@ func TestSessionsUseSourceActivityLastAndRecentOrder(t *testing.T) {
 			t.Fatalf("session %d icon = %q, want %q", index, got, want)
 		}
 	}
-	if view := ansi.Strip(model.renderTable(model.width)); !strings.Contains(view, "Last") || !strings.Contains(view, "C configured") {
-		t.Fatalf("session icons/last column missing:\n%s", view)
+	if view := ansi.Strip(strings.Join(model.renderList(model.width, 5), "\n")); !strings.Contains(view, "C configured") || !strings.Contains(view, "L live") || !strings.Contains(view, relativeAge(now.Add(-time.Hour))) {
+		t.Fatalf("session icons or last-attached age missing:\n%s", view)
 	}
 	model.index = 1
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
@@ -67,8 +67,8 @@ func TestSessionsUseSourceActivityLastAndRecentOrder(t *testing.T) {
 }
 
 func TestPreviewFailedChecksAndWorktreeIndicators(t *testing.T) {
-	defer func() { nerdFontEnabled = true }()
-	nerdFontEnabled = false
+	defer func() { glyphMode = glyphsUnicode }()
+	glyphMode = glyphsASCII
 	prs := parsePullRequests([]byte(`[{"number":42,"state":"OPEN","headRefName":"feature","statusCheckRollup":[{"name":"unit","conclusion":"FAILURE"},{"context":"lint","status":"ERROR"},{"name":"ok","conclusion":"SUCCESS"}]}]`))
 	pr := prs["feature"][0]
 	if pr.Check != checkFailure || strings.Join(pr.FailedChecks, ",") != "unit,lint" {
@@ -87,16 +87,16 @@ func TestPreviewFailedChecksAndWorktreeIndicators(t *testing.T) {
 
 	agent := item{kind: "session", target: "%1", cwd: "/repo", muxSessionName: "dev"}
 	model := newDashboard("/repo")
+	glyphMode = glyphsASCII
 	model.width, model.height = 80, 20
 	model.agents = []item{agent}
 	model.agentGit[agent.cwd] = item{gitLoaded: true, prCheck: checkFailure, prFailedChecks: pr.FailedChecks}
 	model.preview = previewData{target: agent.target, kind: agent.kind, title: "Preview", lines: []string{"Pane dev", failedChecksPreview(pr.FailedChecks), "Pane captured pane output"}}
 	raw := strings.Join(model.preview.lines, "\n")
-	rendered := model.renderPreview(model.width)
-	for _, style := range []string{mutedStyle.Render("Pane "), dangerStyle.Render("Failed checks: ")} {
-		if !strings.Contains(rendered, style) {
-			t.Fatalf("agent preview missing styled label %q:\n%s", ansi.Strip(style), rendered)
-		}
+	rendered := strings.Join(model.renderPreviewLines(model.width, model.previewHeight(), false), "\n")
+	// The pane moves to the meta line, and the failed checks keep their emphasis.
+	if !strings.Contains(rendered, dangerStyle.Render("Failed checks: ")) || strings.Contains(ansi.Strip(rendered), "Pane dev") || !strings.Contains(ansi.Strip(rendered), "dev") {
+		t.Fatalf("agent preview:\n%s", rendered)
 	}
 	if got := strings.Join(model.preview.lines, "\n"); got != raw {
 		t.Fatalf("rendering mutated raw preview lines: %q", got)
@@ -108,67 +108,66 @@ func TestPreviewFailedChecksAndWorktreeIndicators(t *testing.T) {
 	}
 }
 
-func TestActionMenuKeepsSelectionVisible(t *testing.T) {
+func TestWhichKeyCardListsActionsByGroupAndTakesClicks(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/test,1,0")
 	model := newDashboard("/repo")
-	model.tab, model.actionMenu = tabWorktrees, true
-	model.worktrees = []item{{kind: "worktree", cwd: "/repo", branch: "feature", prNumber: 42, prURL: "https://example.test/pr/42", prunable: true}}
-	model.actionMenuIndex = slices.IndexFunc(model.actionMenuEntries(), func(entry actionMenuEntry) bool { return entry.action == menuCleanup })
-	view := ansi.Strip(model.renderActionMenu(40, 5))
-	if !strings.Contains(view, "> [x] Clean up stale record") {
-		t.Fatalf("selected action is not visibly marked:\n%s", view)
-	}
-}
-
-func TestActionMenuUsesSidebarAndOmitsWorktreeCopyActions(t *testing.T) {
-	model := newDashboard("/repo")
-	model.width, model.height, model.tab, model.actionMenu = 120, 24, tabWorktrees, true
-	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature", baseBranch: "main", prNumber: 42, prURL: "https://example.test/pr/42"}}
+	model.width, model.height, model.tab = 120, 24, tabTree
+	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature", baseBranch: "main", prNumber: 42, prURL: "https://example.test/pr/42"}}
 	model.index = 1
 	model.worktreesInFlight = true
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	model = updated.(dashboardModel)
+	if !model.actionMenu || model.menu != menuKindActions {
+		t.Fatal("Space did not open the actions card")
+	}
 	view := ansi.Strip(model.View())
-	for _, expected := range []string{"WORKTREE ACTIONS", "feature", "/feature", "CREATE", "OPEN", "MANAGE", "[a] Add worktree", "Rebase onto main", "Merge into main", "Navigate · key/↵ Run · Esc"} {
+	for _, expected := range []string{"feature › feature", "go", "worktree", "new", "↵ open shell", "g pull request", "h past sessions", "d diff", "r rebase onto", "m merge into main", "x remove worktree", "c new agent", "a add worktree", "v view…", ": command…", " actions ", "press a key", "esc close"} {
 		if !strings.Contains(view, expected) {
-			t.Fatalf("action sidebar missing %q:\n%s", expected, view)
+			t.Fatalf("actions card missing %q:\n%s", expected, view)
 		}
 	}
-	if strings.Contains(view, "refreshing") {
-		t.Fatalf("action sidebar still shows refresh activity:\n%s", view)
-	}
-	if strings.Contains(view, "▌") {
-		t.Fatalf("action sidebar uses a selection marker:\n%s", view)
-	}
-	for _, removed := range []string{"Copy path", "Copy branch"} {
+	for _, removed := range []string{"Copy path", "Copy branch", "refreshing"} {
 		if strings.Contains(view, removed) {
-			t.Fatalf("action sidebar still contains %q:\n%s", removed, view)
+			t.Fatalf("actions card still shows %q:\n%s", removed, view)
 		}
 	}
-	if model.tableHeight() != model.contentHeight()+1 || !model.actionSidebar() {
-		t.Fatalf("action sidebar geometry = table %d content %d sidebar %v", model.tableHeight(), model.contentHeight(), model.actionSidebar())
+	// A click on an entry runs it like its key; a click elsewhere does nothing.
+	entries := model.actionMenuEntries()
+	target := slices.IndexFunc(entries, func(entry actionMenuEntry) bool { return entry.action == menuDiff })
+	for y := range model.height {
+		for x := range model.width {
+			if index, ok := model.actionMenuEntryAt(x, y); ok && index == target {
+				updated, command := model.Update(tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+				if got := updated.(dashboardModel); got.actionMenu || !got.diff || command == nil {
+					t.Fatalf("click on diff at %d,%d: menu %v diff %v", x, y, got.actionMenu, got.diff)
+				}
+				updated, _ = model.Update(tea.MouseMsg{X: 0, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+				if got := updated.(dashboardModel); !got.actionMenu || got.diff || got.index != 1 {
+					t.Fatal("a click outside the card acted")
+				}
+				return
+			}
+		}
 	}
-	model.width = 80
-	if model.actionSidebar() {
-		t.Fatal("narrow action menu did not fall back to stacked layout")
-	}
+	t.Fatal("no cell of the card maps to the diff entry")
 }
 
 func TestAgentActionMenu(t *testing.T) {
 	model := newDashboard("/repo")
-	model.tab, model.actionMenu = tabAgents, true
+	model.tab, model.actionMenu = tabTree, true
 	model.agents = []item{{kind: "session", target: "%7", pane: "%7", status: "done", agentSessionID: "session-id"}}
 	entries := model.actionMenuEntries()
-	labels := make([]string, len(entries))
-	for index := range entries {
-		labels[index] = entries[index].label
+	index := slices.IndexFunc(entries, func(entry actionMenuEntry) bool { return entry.action == menuMarkAgentSeen })
+	if index < 0 || entries[index].label != "mark seen" || entries[index].key != "u" || entries[index].group != "agent" {
+		t.Fatalf("agent action menu = %#v", entries)
 	}
-	joined := strings.Join(labels, ",")
-	if !strings.Contains(joined, "Mark seen") || strings.Contains(joined, "Fork") || strings.Contains(joined, "Prompt") {
-		t.Fatalf("agent action menu = %s", joined)
-	}
-	if actionMenuGroup(menuMarkAgentSeen) != "Attention" {
-		t.Fatalf("mark-seen action group = %q", actionMenuGroup(menuMarkAgentSeen))
+	for _, entry := range entries {
+		if entry.action == menuForkThread {
+			t.Fatalf("agent row offers fork: %#v", entry)
+		}
 	}
 
-	model.actionMenuIndex = slices.IndexFunc(entries, func(entry actionMenuEntry) bool { return entry.action == menuMarkAgentSeen })
+	model.actionMenuIndex = index
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(dashboardModel)
 	if command == nil || model.action != actionRunning {
@@ -176,11 +175,10 @@ func TestAgentActionMenu(t *testing.T) {
 	}
 
 	model = newDashboard("/repo")
-	model.tab = tabAgents
 	model.agents = []item{{kind: "session", target: "%7", pane: "%7", status: "working", agentSessionID: "session-id"}}
 	for _, entry := range model.actionMenuEntries() {
-		if entry.action == menuMarkAgentSeen || strings.Contains(entry.label, "Fork") {
-			t.Fatalf("working agent exposed removed control action %#v", entry)
+		if entry.action == menuMarkAgentSeen || entry.action == menuForkThread {
+			t.Fatalf("working agent exposed %#v", entry)
 		}
 	}
 }
@@ -202,7 +200,7 @@ func TestDashboardErrorText(t *testing.T) {
 
 func TestActionMenuPausesAndResumesRefreshes(t *testing.T) {
 	model := newDashboard("/repo")
-	model.tab, model.actionMenu = tabWorktrees, true
+	model.tab, model.actionMenu = tabTree, true
 	model.agentsInFlight, model.worktreesInFlight, model.sessionsInFlight = false, false, false
 	model.agents = []item{{target: "old-agent"}}
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}}
@@ -239,66 +237,87 @@ func TestActionMenuPausesAndResumesRefreshes(t *testing.T) {
 
 	updated, command = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(dashboardModel)
-	if command == nil || model.actionMenu || !model.agentsInFlight || !model.worktreesInFlight || !model.sessionsInFlight || model.previewRequest == 1 {
-		t.Fatalf("closing actions did not resume refreshes: menu=%v agents=%v worktrees=%v sessions=%v preview=%d", model.actionMenu, model.agentsInFlight, model.worktreesInFlight, model.sessionsInFlight, model.previewRequest)
+	if command == nil || model.actionMenu || !model.agentsInFlight || !model.worktreesInFlight || !model.sessionsInFlight {
+		t.Fatalf("closing actions did not resume refreshes: menu=%v agents=%v worktrees=%v sessions=%v", model.actionMenu, model.agentsInFlight, model.worktreesInFlight, model.sessionsInFlight)
 	}
 }
 
-func TestActionMenuKeysAreUniqueVisibleAndDispatchDirectly(t *testing.T) {
+// keyMsgFor builds the key press an entry's key names.
+func keyMsgFor(key string) tea.KeyMsg {
+	switch key {
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "ctrl+r":
+		return tea.KeyMsg{Type: tea.KeyCtrlR}
+	case "ctrl+o":
+		return tea.KeyMsg{Type: tea.KeyCtrlO}
+	}
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}
+}
+
+// Each key keeps one meaning: a direct key does in the list what it does in
+// the Space card, and a menu-only key does nothing of its own in the list.
+func TestActionMenuKeysAreUniqueAndDispatchDirectlyUnlessMenuOnly(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("TMUX", "/tmp/test,1,0")
 	check := func(name string, makeModel func() dashboardModel) {
 		t.Helper()
 		entries := makeModel().actionMenuEntries()
 		keys := map[string]bool{}
+		menuOnlyCount := 0
 		for _, entry := range entries {
-			if strings.Contains(entry.label, "Copy") {
-				t.Fatalf("%s exposed copy action %#v", name, entry)
-			}
-			if entry.key == "" || entry.footer == "" || keys[entry.key] {
+			if entry.key == "" || entry.label == "" || entry.group == "" || keys[entry.key] {
 				t.Fatalf("%s action metadata = %#v", name, entries)
 			}
 			keys[entry.key] = true
 
-			key := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(entry.key)}
-			if entry.key == "ctrl+r" {
-				key = tea.KeyMsg{Type: tea.KeyCtrlR}
-			}
 			menu := makeModel()
 			menu.actionMenu = true
-			updated, menuCommand := menu.Update(key)
+			updated, menuCommand := menu.Update(keyMsgFor(entry.key))
 			menu = updated.(dashboardModel)
 
 			direct := makeModel()
-			updated, directCommand := direct.Update(key)
+			updated, directCommand := direct.Update(keyMsgFor(entry.key))
 			direct = updated.(dashboardModel)
-			if menu.actionMenu || direct.actionMenu || menu.action != direct.action || menu.diff != direct.diff || (menuCommand == nil) != (directCommand == nil) {
-				t.Fatalf("%s key %q diverged: menu=%#v direct=%#v", name, entry.key, menu, direct)
+
+			if entry.menuOnly {
+				menuOnlyCount++
+				if menu.action == actionNone && menuCommand == nil && !menu.diff && menu.tab == tabTree {
+					t.Fatalf("%s menu key %q did nothing", name, entry.key)
+				}
+				if direct.action != actionNone || direct.actionMenu || direct.diff || direct.tab != tabTree || direct.fetching {
+					t.Fatalf("%s menu-only key %q acted directly: action %d tab %d", name, entry.key, direct.action, direct.tab)
+				}
+				continue
+			}
+			if menu.actionMenu != direct.actionMenu || menu.menu != direct.menu || menu.action != direct.action || menu.diff != direct.diff || menu.tab != direct.tab || (menuCommand == nil) != (directCommand == nil) {
+				t.Fatalf("%s key %q diverged: menu action %d/%v, direct action %d/%v", name, entry.key, menu.action, menu.actionMenu, direct.action, direct.actionMenu)
 			}
 		}
+		if strings.HasPrefix(name, "worktree") && menuOnlyCount == 0 {
+			t.Fatalf("%s has no menu-only actions", name)
+		}
 	}
-	worktree := func() dashboardModel {
+	check("worktree", func() dashboardModel {
 		model := newDashboard("/repo")
-		model.tab, model.width = tabWorktrees, 40
-		model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature", prNumber: 1, prURL: "https://example.test/pr/1"}}
-		model.index = 1
-		return model
-	}
-	check("worktree", worktree)
-	check("prunable worktree", func() dashboardModel {
-		model := newDashboard("/repo")
-		model.tab = tabWorktrees
-		model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main"}, {kind: "worktree", target: "/gone", cwd: "/gone", branch: "gone", prunable: true}}
+		model.tab, model.width = tabTree, 40
+		model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature", prNumber: 1, prURL: "https://example.test/pr/1"}}
 		model.index = 1
 		return model
 	})
-	if view := ansi.Strip(func() string { model := worktree(); model.actionMenu = true; return model.renderActionMenu(40, 12) }()); !strings.Contains(view, "[a] Add worktree") || strings.Contains(view, "Open new window") || strings.Contains(view, "Run worktree command") {
-		t.Fatalf("unexpected narrow action menu:\n%s", view)
-	}
+	check("worktree, prunable", func() dashboardModel {
+		model := newDashboard("/repo")
+		model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", branch: "main", primary: true}, {kind: "worktree", target: "/gone", cwd: "/gone", branch: "gone", prunable: true}}
+		model.index = 1
+		return model
+	})
 	check("agent", func() dashboardModel {
 		model := newDashboard("/repo")
-		model.tab = tabAgents
-		model.agents = []item{{kind: "session", target: "%1", pane: "%1", cwd: "/repo", status: "done", agentSessionID: "session-id", muxWindowName: "feature", prNumber: 1, prURL: "https://example.test/pr/1"}}
+		agent := item{kind: "session", target: "%1", pane: "%1", cwd: "/feature", status: "done", agentSessionID: "session-id", muxWindowName: "feature"}
+		model.agents = []item{agent}
+		model.worktrees = []item{{kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature", prNumber: 1}}
+		attachAgentsToWorktrees(model.worktrees, model.agents)
 		return model
 	})
 	check("session", func() dashboardModel {
@@ -358,62 +377,69 @@ esac
 
 func TestPrunableCleanupAndErrorPersistence(t *testing.T) {
 	model := newDashboard("/repo")
-	model.tab = tabWorktrees
+	model.tab = tabTree
 	model.worktrees = []item{{kind: "worktree", target: "/repo", cwd: "/repo", current: true}, {kind: "worktree", target: "/gone", cwd: "/gone", branch: "gone", prunable: true}}
 	model.index = 1
-	entries := model.actionMenuEntries()
-	if !strings.Contains(strings.Join(func() []string {
-		labels := make([]string, len(entries))
-		for i := range entries {
-			labels[i] = entries[i].label
-		}
-		return labels
-	}(), ","), "Clean up stale record") {
-		t.Fatalf("prunable worktree has no cleanup action: %#v", entries)
+	if !slices.ContainsFunc(model.actionMenuEntries(), func(entry actionMenuEntry) bool {
+		return entry.action == menuCleanup && entry.key == "e" && entry.menuOnly && entry.label == "erase stale record"
+	}) {
+		t.Fatalf("prunable worktree has no cleanup action: %#v", model.actionMenuEntries())
 	}
+	// The current worktree offers neither cleanup nor removal.
+	model.index = 0
+	for _, entry := range model.actionMenuEntries() {
+		if entry.action == menuCleanup || entry.action == menuRemove {
+			t.Fatalf("current worktree offers %q", entry.label)
+		}
+	}
+	model.index = 1
 	model.err = errors.New("failed action")
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
 	model = updated.(dashboardModel)
 	if model.err == nil {
 		t.Fatal("navigation cleared action error")
 	}
-	if footer := ansi.Strip(model.renderFooter(80)); strings.Contains(footer, "Error:") || !strings.Contains(footer, "Failed action") || !strings.Contains(footer, "Esc Dismiss") {
+	if footer := ansi.Strip(model.renderFooter(80)); strings.Contains(footer, "Error:") || !strings.Contains(footer, "Failed action") || !strings.Contains(footer, "esc dismiss") {
 		t.Fatalf("persistent error footer = %q", footer)
 	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if updated.(dashboardModel).err != nil {
-		t.Fatal("Esc did not clear action error")
+	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if updated.(dashboardModel).err != nil || command != nil {
+		t.Fatal("Esc did not clear the action error, or quit instead")
 	}
 }
 
 func TestErrorFooterOffersDismissOnlyWhenEscClears(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab = 100, 24, tabWorktrees
+	model.width, model.height, model.tab = 100, 24, tabTree
 	model.worktreesLoaded, model.worktreeErr = true, errors.New("git rev-parse: fatal: broken")
 	// Esc quits on refresh errors, so offering Dismiss would quit the dashboard.
-	if footer := ansi.Strip(model.renderFooter(100)); strings.Contains(footer, "Dismiss") || !strings.Contains(footer, "q Quit") {
+	if footer := ansi.Strip(model.renderFooter(100)); strings.Contains(footer, "dismiss") || !strings.Contains(footer, "git rev-parse: fatal: broken") {
 		t.Fatalf("refresh error footer = %q", footer)
 	}
 	model.err = errors.New("failed action")
-	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "Esc Dismiss") {
+	if footer := ansi.Strip(model.renderFooter(100)); !strings.Contains(footer, "esc dismiss") {
 		t.Fatalf("action error footer = %q", footer)
 	}
 }
 
 func TestAgentRemoveActionConfirmsThenRefreshes(t *testing.T) {
 	model := newDashboard("/repo")
-	model.width, model.height, model.tab, model.agentsLoaded = 120, 30, tabAgents, true
-	model.agents = []item{{kind: "session", target: "%7", pane: "%7", title: "π - Fix login", status: "working", agentSessionID: "session-id"}}
+	model.width, model.height, model.tab, model.agentsLoaded = 120, 30, tabTree, true
+	model.agents = []item{{kind: "session", target: "%7", pane: "%7", title: "π - Fix login", status: "working", agentSessionID: "session-id", muxSessionName: "dev", muxWindowIndex: "1"}}
 	if !slices.ContainsFunc(model.actionMenuEntries(), func(entry actionMenuEntry) bool {
-		return entry.action == menuRemove && entry.key == "r" && entry.label == "Remove agent"
+		return entry.action == menuRemove && entry.key == "x" && entry.label == "close agent" && !entry.menuOnly
 	}) {
 		t.Fatalf("agent menu = %#v", model.actionMenuEntries())
 	}
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	model = updated.(dashboardModel)
 	view := ansi.Strip(model.View())
-	if model.action != actionRemoveAgent || model.actionTarget.pane != "%7" || !strings.Contains(view, "Will close Pi in tmux pane %7.") || !strings.Contains(view, "Remove π - Fix login?") {
+	if model.action != actionRemoveAgent || model.actionTarget.pane != "%7" || !strings.Contains(view, "Will close Pi in tmux pane %7.") || !strings.Contains(view, "Close dev:1?") {
 		t.Fatalf("agent removal confirmation = %d:\n%s", model.action, view)
+	}
+	// Letters do not confirm.
+	if pressed, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}}); pressed.(dashboardModel).action != actionRemoveAgent || command != nil {
+		t.Fatal("x confirmed agent removal")
 	}
 	if cancelled, _ := model.Update(tea.KeyMsg{Type: tea.KeyEsc}); cancelled.(dashboardModel).action != actionNone {
 		t.Fatal("Esc did not cancel agent removal")
