@@ -252,10 +252,10 @@ func TestTreeRowActionSets(t *testing.T) {
 	if got, err := model.actionRepo(); got != other || err != nil {
 		t.Fatalf("other project repo = %q, %v; want %q", got, err, other)
 	}
-	// A folder outside Git has no repository; the launch one serves.
+	// A folder outside Git is an error too, never the launch repository.
 	pick("%8")
-	if got, err := model.actionRepo(); got != model.cwd || err != nil {
-		t.Fatalf("folder outside Git repo = %q, %v", got, err)
+	if got, err := model.actionRepo(); err == nil || got != "" || !strings.Contains(err.Error(), "not in a Git repository") {
+		t.Fatalf("folder outside Git repo = %q, %v; want an error", got, err)
 	}
 	// A gone folder is an error, never a quiet switch to the launch repository.
 	pick("%2")

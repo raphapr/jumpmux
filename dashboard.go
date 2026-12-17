@@ -160,6 +160,7 @@ type dashboardModel struct {
 	agentGitRefreshed, worktreeGitRefreshed, worktreeFullRefreshed        time.Time
 	worktreePending                                                       int
 	err, agentErr, worktreeErr, sessionsErr                               error
+	launchOutsideGit                                                      bool // jumpmux runs in a folder outside Git
 	notice                                                                string
 	noticeUntil                                                           time.Time
 	lastClickTarget                                                       string
@@ -593,17 +594,15 @@ func (m dashboardModel) actionRepo() (string, error) {
 	if ok && selected.kind == "worktree" && selected.repo != "" {
 		return selected.repo, nil
 	}
-	// A Tree row of another project targets that project, not the launch
-	// directory. A gone folder is an error, never a quiet switch to another
-	// repository; a folder outside Git, such as a scratch agent's, has no
-	// repository of its own, so the launch one serves.
+	// A Tree row targets its own project, never quietly the launch repository.
 	if ok && m.tab == tabTree && selected.cwd != "" {
 		if _, err := os.Stat(selected.cwd); err != nil {
 			return "", fmt.Errorf("the project folder %s is unavailable: %w", compactHome(selected.cwd), err)
 		}
-		if _, err := gitOutput(selected.cwd, "rev-parse", "--show-toplevel"); err == nil {
-			return selected.cwd, nil
+		if _, err := gitOutput(selected.cwd, "rev-parse", "--show-toplevel"); err != nil {
+			return "", fmt.Errorf("%s is not in a Git repository; new agents and worktrees need one", compactHome(selected.cwd))
 		}
+		return selected.cwd, nil
 	}
 	return m.cwd, nil
 }
@@ -1830,6 +1829,11 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.stage == worktreeListStage {
+			// A launch folder outside Git has no worktrees, which is no error.
+			m.launchOutsideGit = errors.Is(msg.err, errOutsideGit)
+			if m.launchOutsideGit {
+				msg.err = nil
+			}
 			m.worktreesLoaded, m.worktreeErr = true, msg.err
 			if msg.err == nil {
 				m.worktreesRefreshed = m.now
@@ -2545,6 +2549,16 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	for _, entry := range m.actionMenuEntries() {
 		if entry.key == key && !entry.menuOnly {
 			return m.executeAction(entry.action)
+		}
+	}
+	// Say why a Git key does nothing on a row outside Git.
+	if selected, ok := m.selected(); ok && m.tab == tabTree && (key == "d" || key == "a" || key == "c") {
+		if selected.kind == treeGroupKind && foldHasAgent(selected) {
+			selected = selected.agents[0]
+		}
+		if selected.kind == "session" && m.gitItem(selected).outsideGit {
+			m.err = fmt.Errorf("%s is not in a Git repository", compactHome(selected.cwd))
+			return m, nil
 		}
 	}
 

@@ -41,6 +41,13 @@ func (m dashboardModel) rowActions() rowActions {
 	return actionsNone
 }
 
+// withoutGitEntries drops new agent and add worktree, which need a repository.
+func withoutGitEntries(entries []actionMenuEntry) []actionMenuEntry {
+	return slices.DeleteFunc(slices.Clone(entries), func(entry actionMenuEntry) bool {
+		return entry.action == menuNewAgent || entry.action == menuAddWorktree
+	})
+}
+
 // foldHasAgent reports whether a folded project holds an agent. Its rows are
 // sorted most urgent first, and worktrees rank last.
 func foldHasAgent(fold item) bool {
@@ -90,8 +97,14 @@ func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
 		if waiting {
 			entries = append(entries, entry(menuNextAttention, "n", "next waiting", "go"))
 		}
+		if m.launchOutsideGit {
+			newEntries = withoutGitEntries(newEntries)
+		}
 		return append(entries, newEntries...)
 	case actionsProject:
+		if foldHasAgent(selected) && m.gitItem(selected.agents[0]).outsideGit {
+			newEntries = withoutGitEntries(newEntries)
+		}
 		entries = append(entries, entry(menuOpen, "enter", map[bool]string{true: "jump to most urgent", false: "open project"}[foldHasAgent(selected)], "go"))
 		if waiting {
 			entries = append(entries, entry(menuNextAttention, "n", "next waiting", "go"))
@@ -105,6 +118,11 @@ func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
 		worktree, hosted = m.matchingWorktree(selected)
 	}
 	gitItem := m.gitItem(selected)
+	// Outside Git there is no diff, and no repository for a worktree or agent.
+	outside := agent && gitItem.outsideGit
+	if outside {
+		newEntries = withoutGitEntries(newEntries)
+	}
 	if agent {
 		entries = append(entries, entry(menuOpen, "enter", "jump to pane", "go"))
 	} else {
@@ -127,7 +145,9 @@ func (m dashboardModel) actionMenuEntries() []actionMenuEntry {
 		}
 		entries = append(entries, entry(menuRemove, "x", "close agent", "agent"))
 	}
-	entries = append(entries, entry(menuDiff, "d", "diff", "worktree"))
+	if !outside {
+		entries = append(entries, entry(menuDiff, "d", "diff", "worktree"))
+	}
 	if gitItem.branch != "" && !selected.prunable {
 		entries = append(entries, menuOnly(menuFetch, "s", "sync (fetch)", "worktree"))
 	}

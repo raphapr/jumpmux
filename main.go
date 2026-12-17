@@ -93,6 +93,8 @@ type item struct {
 	repo string
 	// thread holds what the Threads tab shows of a Pi session file; target is the file.
 	thread threadRecord
+	// outsideGit marks an agent folder that is in no Git repository.
+	outsideGit bool
 	// group is the name of the project a Tree row belongs to; groupKey is the
 	// project's root folder, which identifies it in folds and comparisons.
 	group, groupKey string
@@ -290,8 +292,28 @@ func worktreeItems(worktrees []worktree, current, repo string) []item {
 // of the repository behind each directory in others. A directory that is not
 // in a repository is skipped, and each worktree is listed once. The error for
 // cwd is returned only when no worktree is found anywhere.
+// errOutsideGit reports a launch folder in no Git repository, such as the home
+// folder: the Tree then lists agents only, and that is not a failure.
+var errOutsideGit = errors.New("not in a Git repository")
+
+// insideGitRepo reports whether dir or a parent holds a .git entry, which is
+// how a failed listing is told from a folder outside Git.
+func insideGitRepo(dir string) bool {
+	for dir = filepath.Clean(dir); ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return false
+		}
+	}
+}
+
 func listRepositoryWorktrees(cwd string, others []string) ([]item, error) {
 	items, err := listWorktreeItems(cwd)
+	if err != nil && !insideGitRepo(cwd) {
+		err = errOutsideGit
+	}
 	seen := make(map[string]bool, len(items))
 	for _, item := range items {
 		seen[filepath.Clean(item.cwd)] = true
@@ -366,6 +388,10 @@ func agentGitDetails(agents []item, withPR bool) []item {
 	loadGitDetailsParallel(items, func(item item) item {
 		item = loadGitDetails(item, localDefaultBranch(item.cwd))
 		if !item.gitLoaded {
+			// Tell a folder outside Git, such as the home folder, from a failed read.
+			if _, err := gitOutput(item.cwd, "rev-parse", "--git-dir"); err != nil {
+				item.outsideGit = true
+			}
 			item.gitLoaded = true
 			return item
 		}

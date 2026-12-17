@@ -46,7 +46,7 @@ The `Space` card has four columns:
 - **worktree:** `d` diff, `s` sync (`git fetch`), `r` rebase onto the default branch, `m` merge into it, `e` erase a stale record, `x` remove worktree.
 - **new:** `c` new agent, `a` add worktree, `v` view, `:` command.
 
-An entry shows only when it applies. `o`, `g`, `h`, `s`, `r`, `m`, and `e` work only inside the card, so those letters stay free in the list, and the palette shows them as `␣ r`. The `v` card has `b` board, `d` comfortable rows, `p` pin preview, `s` this tmux session's agents, `r` worktrees of all repositories, `t` theme, and `g` glyph set. The palette (`:`) finds any of these by name, plus actions with no key, such as removing every merged worktree.
+An entry shows only when it applies. An agent outside Git, such as one in your home folder, has no `d` diff, `c` new agent, or `a` add worktree, since there is no repository to use; those keys say so. `o`, `g`, `h`, `s`, `r`, `m`, and `e` work only inside the card, so those letters stay free in the list, and the palette shows them as `␣ r`. The `v` card has `b` board, `d` comfortable rows, `p` pin preview, `s` this tmux session's agents, `r` worktrees of all repositories, `t` theme, and `g` glyph set. The palette (`:`) finds any of these by name, plus actions with no key, such as removing every merged worktree.
 
 Sessions and History search as you type, so letters are text there. Their keys use `Ctrl`, as listed in their sections. In the diff view, `b` switches between uncommitted changes and the whole branch, `[` and `]` jump between files, and `c` and `C` comment on lines.
 

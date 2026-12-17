@@ -513,7 +513,7 @@ func (m dashboardModel) treeEmptyMessage() string {
 		return "No live agents. Press v b to show the list."
 	case m.extensionMissing:
 		return "No agents or worktrees. Run jumpmux setup, then start Pi in tmux."
-	case m.worktreeErr != nil:
+	case m.launchOutsideGit || m.worktreeErr != nil:
 		return "No agents, and no worktrees here: this folder is not a Git repository."
 	}
 	return "No agents or worktrees. Press c to start an agent, or a to add a worktree."

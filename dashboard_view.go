@@ -1362,6 +1362,8 @@ func (m dashboardModel) rowHints() []string {
 	}
 	peek := keyHint("p", map[bool]string{true: "close peek", false: "peek"}[m.peek])
 	switch {
+	case !ok && m.launchOutsideGit:
+		return []string{keyHint("/", "search")}
 	case !ok:
 		return []string{keyHint("c", "new agent"), keyHint("a", "add worktree"), keyHint("/", "search")}
 	case selected.kind == treeGroupKind:
@@ -1372,7 +1374,7 @@ func (m dashboardModel) rowHints() []string {
 	hints := []string{keyHint("enter", map[bool]string{true: "answer", false: "jump"}[selected.status == "question"]), keyHint("i", "reply"), peek}
 	if waiting {
 		hints = append(hints, keyHint("n", "next"))
-	} else {
+	} else if !m.gitItem(selected).outsideGit {
 		hints = append(hints, keyHint("d", "diff"))
 	}
 	return append(hints, m.foldHint(selected)...)

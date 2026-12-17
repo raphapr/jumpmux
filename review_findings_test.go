@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -746,6 +747,84 @@ func TestOldIndexRecordsAreReadAgain(t *testing.T) {
 		if thread.target == path && (thread.thread.Tokens != 4242 || thread.thread.Provider != "anthropic") {
 			t.Fatalf("old record not read again: tokens %d, provider %q", thread.thread.Tokens, thread.thread.Provider)
 		}
+	}
+}
+
+// Started in a folder outside Git, such as the home folder, the Tree lists
+// agents without a Git error, and offers no worktree or new agent of its own.
+func TestLaunchOutsideGitIsNoError(t *testing.T) {
+	plain, repo := t.TempDir(), newAgentTestRepo(t)
+	if insideGitRepo(plain) || !insideGitRepo(filepath.Join(repo, "sub", "dir")) {
+		t.Fatalf("insideGitRepo: plain %v, repo %v", insideGitRepo(plain), insideGitRepo(repo))
+	}
+	if _, err := listRepositoryWorktrees(plain, nil); !errors.Is(err, errOutsideGit) {
+		t.Fatalf("outside Git err = %v", err)
+	}
+	if items, err := listRepositoryWorktrees(plain, []string{repo}); err != nil || len(items) != 1 {
+		t.Fatalf("other repositories: %d items, %v", len(items), err)
+	}
+	model := newDashboard(plain)
+	model.tab, model.width, model.height, model.agentsLoaded = tabTree, 120, 30, true
+	updated, _ := model.Update(worktreeDataMsg{stage: worktreeListStage, generation: model.worktreeGeneration, err: errOutsideGit})
+	model = updated.(dashboardModel)
+	if model.worktreeErr != nil || !model.launchOutsideGit || !model.worktreesLoaded {
+		t.Fatalf("worktree error %v, outside %v, loaded %v", model.worktreeErr, model.launchOutsideGit, model.worktreesLoaded)
+	}
+	view := ansi.Strip(model.View())
+	if strings.Contains(view, "error") || !strings.Contains(view, "not a Git repository") {
+		t.Fatalf("view:\n%s", view)
+	}
+	if hints := ansi.Strip(strings.Join(model.rowHints(), " ")); strings.Contains(hints, "new agent") || strings.Contains(hints, "add worktree") {
+		t.Fatalf("hints = %q", hints)
+	}
+	for _, entry := range model.actionMenuEntries() {
+		if entry.action == menuNewAgent || entry.action == menuAddWorktree {
+			t.Fatalf("card offers %q", entry.label)
+		}
+	}
+}
+
+// Git details mark a folder in no repository, and only that.
+func TestAgentGitDetailsMarkFoldersOutsideGit(t *testing.T) {
+	plain, repo := t.TempDir(), newAgentTestRepo(t)
+	details := agentGitDetails([]item{{cwd: plain}, {cwd: repo}}, false)
+	if len(details) != 2 || !details[0].outsideGit || details[1].outsideGit {
+		t.Fatalf("outside Git: plain %v, repo %v", details[0].outsideGit, details[1].outsideGit)
+	}
+}
+
+// An agent outside Git offers no diff, new agent, or worktree, and those keys
+// say why instead of acting on the launch repository.
+func TestAgentOutsideGitHasNoGitActions(t *testing.T) {
+	model := treeModel()
+	model.agentGit = map[string]item{"/work/me": {cwd: "/work/me", gitLoaded: true, outsideGit: true}}
+	model.restoreSelection("%3")
+	for _, entry := range model.actionMenuEntries() {
+		if entry.action == menuDiff || entry.action == menuNewAgent || entry.action == menuAddWorktree {
+			t.Fatalf("outside Git the card offers %q", entry.label)
+		}
+	}
+	if hints := ansi.Strip(strings.Join(model.rowHints(), " ")); strings.Contains(hints, "diff") {
+		t.Fatalf("hints = %q", hints)
+	}
+	for _, key := range []string{"d", "a", "c"} {
+		next := press(t, model, key)
+		if next.diff || next.action != actionNone || next.err == nil || !strings.Contains(next.err.Error(), "not in a Git repository") {
+			t.Fatalf("%s: diff %v, action %v, err %v", key, next.diff, next.action, next.err)
+		}
+	}
+	// A folded project of such agents drops new agent and add worktree too.
+	model.treeClosed = map[string]bool{foldTarget("/work/me"): true}
+	model.restoreSelection(foldTarget("/work/me"))
+	for _, entry := range model.actionMenuEntries() {
+		if entry.action == menuNewAgent || entry.action == menuAddWorktree {
+			t.Fatalf("folded project outside Git offers %q", entry.label)
+		}
+	}
+	// An agent in a repository keeps them.
+	model.restoreSelection("%1")
+	if !slices.ContainsFunc(model.actionMenuEntries(), func(entry actionMenuEntry) bool { return entry.action == menuDiff }) {
+		t.Fatal("an agent in Git lost its diff")
 	}
 }
 
