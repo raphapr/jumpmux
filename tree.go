@@ -152,7 +152,18 @@ func (m dashboardModel) treeRows() []item {
 		}
 	}
 	current := projectName(m.cwd)
+	latest := map[*group]time.Time{}
+	if m.treeByActivity {
+		// Newest change first; a worktree without an agent has none, so it goes last.
+		for _, entry := range groups {
+			slices.SortStableFunc(entry.rows, func(a, b item) int { return b.updated.Compare(a.updated) })
+			latest[entry] = entry.rows[0].updated
+		}
+	}
 	slices.SortStableFunc(groups, func(a, b *group) int {
+		if order := latest[b].Compare(latest[a]); order != 0 {
+			return order
+		}
 		if order := cmp.Compare(btoi(a.base != current), btoi(b.base != current)); order != 0 {
 			return order
 		}

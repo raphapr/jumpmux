@@ -176,6 +176,7 @@ func (m dashboardModel) viewMenuEntries() []actionMenuEntry {
 	return []actionMenuEntry{
 		entry(menuBoard, "b", on(m.treeBoard, "list", "board"), "layout"),
 		entry(menuDensity, "d", on(m.treeComfy, "compact rows", "comfortable rows"), "layout"),
+		entry(menuOrder, "o", on(m.treeByActivity, "by name", "by activity"), "layout"),
 		entry(menuPinPreview, "p", on(m.previewShown(), "hide preview", "pin preview"), "layout"),
 		entry(menuScope, "s", on(m.scope == scopeSession, "all sessions", "this session"), "scope"),
 		entry(menuAllRepos, "r", on(m.worktreeScopeAll, "this repo", "all repos"), "scope"),
@@ -292,6 +293,9 @@ func (m dashboardModel) executeViewAction(action menuAction) (tea.Model, tea.Cmd
 	case menuDensity:
 		m.treeComfy = !m.treeComfy
 		m.setNotice("Tree: " + map[bool]string{true: "comfortable rows", false: "compact rows"}[m.treeComfy])
+	case menuOrder:
+		m.treeByActivity = !m.treeByActivity
+		m.setNotice("Tree: " + map[bool]string{true: "by activity", false: "by name"}[m.treeByActivity])
 	case menuFilter, menuNoAgent:
 		m.treeLens = map[bool]treeLens{true: lensNoAgent, false: m.treeLens.next()}[action == menuNoAgent]
 		m.setNotice("Filter: " + strings.ToLower(m.treeLens.label()))
@@ -331,7 +335,7 @@ func (m dashboardModel) executeViewAction(action menuAction) (tea.Model, tea.Cmd
 		m.index = 0
 		return m, cmd
 	}
-	if action == menuBoard || action == menuDensity || action == menuFilter || action == menuNoAgent || action == menuFoldAll {
+	if action == menuBoard || action == menuDensity || action == menuOrder || action == menuFilter || action == menuNoAgent || action == menuFoldAll {
 		m.persistView()
 	}
 	m.restoreSelection(target)

@@ -1264,6 +1264,9 @@ func (m dashboardModel) headerStatus() string {
 	if m.worktreeScopeAll {
 		parts = append(parts, paint(mutedStyle, "all repos"))
 	}
+	if m.treeByActivity && !m.treeBoard {
+		parts = append(parts, paint(mutedStyle, "by activity"))
+	}
 	question, unseen, working := agentCounts(m.agents)
 	idle := len(m.agents) - question - unseen - working
 	for _, count := range []struct {

@@ -750,6 +750,40 @@ func TestOldIndexRecordsAreReadAgain(t *testing.T) {
 	}
 }
 
+// v o orders projects and their rows by last change, newest first, with
+// agentless worktrees last; the header says so, and the next run keeps it.
+func TestTreeOrdersByActivity(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	model := treeModel()
+	// By name, the launch project api leads: its worktree, then %1; then me (%3), then web (%2).
+	if got := rowTargets(model.rows()); got != "/src/api %1 %3 %2" {
+		t.Fatalf("by name = %q", got)
+	}
+	for index, ago := range map[int]time.Duration{0: 3 * time.Hour, 1: time.Hour, 2: time.Minute} {
+		model.allAgents[index].updated = model.now.Add(-ago)
+	}
+	model.agents = model.allAgents
+	for index := range model.worktrees {
+		model.worktrees[index].agents = nil
+	}
+	attachAgentsToWorktrees(model.worktrees, model.allAgents)
+	model = press(t, model, "v", "o")
+	// web changed a minute ago, me an hour ago, api three hours ago; in api
+	// the agent leads the worktree that has none.
+	if got := rowTargets(model.rows()); got != "%2 %3 %1 /src/api" {
+		t.Fatalf("by activity = %q", got)
+	}
+	if header := ansi.Strip(model.renderHeader(model.width)); !strings.Contains(header, "by activity") {
+		t.Fatalf("header = %q", header)
+	}
+	if next := newDashboardForLaunch("/src/api", ""); !next.treeByActivity {
+		t.Fatal("order by activity was not kept for the next run")
+	}
+	if model = press(t, model, "v", "o"); model.treeByActivity || rowTargets(model.rows()) != "/src/api %1 %3 %2" {
+		t.Fatalf("back by name = %q", rowTargets(model.rows()))
+	}
+}
+
 // Started in a folder outside Git, such as the home folder, the Tree lists
 // agents without a Git error, and offers no worktree or new agent of its own.
 func TestLaunchOutsideGitIsNoError(t *testing.T) {

@@ -202,6 +202,7 @@ type dashboardModel struct {
 	treeClosed           map[string]bool
 	treeLens             treeLens
 	treeBoard, treeComfy bool
+	treeByActivity       bool // projects and their rows by last change, not by name
 	peek                 bool
 	// menu is which which-key card actionMenu shows; paletteIndex is the
 	// selected command palette match.
@@ -315,6 +316,7 @@ const (
 	menuFilter
 	menuHelp
 	menuNoAgent
+	menuOrder
 )
 
 // actionMenuEntry is one action. group is its column in the which-key card;
@@ -634,7 +636,7 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 	m.clearActionError()
 	selected, ok := m.selected()
 	switch action {
-	case menuView, menuPalette, menuHelp, menuTheme, menuPinPreview, menuGlyphs, menuBoard, menuDensity, menuFilter, menuNoAgent, menuFoldAll, menuScope, menuAllRepos, menuPrevAttention, menuPastSessions:
+	case menuView, menuPalette, menuHelp, menuTheme, menuPinPreview, menuGlyphs, menuBoard, menuDensity, menuOrder, menuFilter, menuNoAgent, menuFoldAll, menuScope, menuAllRepos, menuPrevAttention, menuPastSessions:
 		return m.executeViewAction(action)
 	case menuShell:
 		// An agent row opens a new shell window in the worktree it runs in.
@@ -3063,7 +3065,7 @@ func helpSections() []helpSection {
 			{"d, x", "Diff; close the agent or remove the worktree"},
 			{"c, a", "New agent from a prompt / add a worktree"},
 			{"Space", "Actions: shell, PR, history, sync, rebase"},
-			{"v", "View: board, rows, preview, scope, theme"},
+			{"v", "View: board, rows, order, preview, scope, theme"},
 			{":", "Command palette: every action by name"},
 		}},
 		{"Sessions tab", tabSessions, []helpRow{
