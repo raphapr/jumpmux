@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -93,6 +94,50 @@ func TestCatppuccinSemanticContrast(t *testing.T) {
 		}
 		if contrast := themeContrast(t, palette.text.Light, palette.selected.Light); contrast < 4.5 {
 			t.Fatalf("%s selected text contrast = %.2f, want >= 4.5", scheme.slug(), contrast)
+		}
+	}
+}
+
+// The secondary color keeps idle rows readable yet apart from active text, in
+// truecolor and after the terminal maps it to 256 colors.
+func TestSecondaryColorIsReadableAndDistinct(t *testing.T) {
+	previousProfile, previousDark := lipgloss.ColorProfile(), lipgloss.HasDarkBackground()
+	defer func() {
+		lipgloss.SetColorProfile(previousProfile)
+		lipgloss.SetHasDarkBackground(previousDark)
+		applyColorScheme(schemeDefault)
+	}()
+	for _, scheme := range colorSchemes {
+		palette := themePalettes[scheme]
+		for _, dark := range []bool{false, true} {
+			pick := func(color lipgloss.AdaptiveColor) string {
+				if dark {
+					return color.Dark
+				}
+				return color.Light
+			}
+			name := fmt.Sprintf("%s dark=%t", scheme.slug(), dark)
+			// Themes without a background use the terminal's; these stand in.
+			background := pick(palette.background)
+			if background == "" {
+				background = map[bool]string{true: "#1E1E2E", false: "#FAFAFA"}[dark]
+			}
+			if contrast := themeContrast(t, pick(palette.secondary), background); contrast < 4.5 {
+				t.Errorf("%s secondary contrast = %.2f, want >= 4.5", name, contrast)
+			}
+			if gap := themeContrast(t, pick(palette.secondary), pick(palette.text)); gap < 1.5 {
+				t.Errorf("%s secondary is %.2f from text, want >= 1.5", name, gap)
+			}
+			if themeContrast(t, pick(palette.secondary), background) > themeContrast(t, pick(palette.text), background) ||
+				themeContrast(t, pick(palette.secondary), background) < themeContrast(t, pick(palette.dimmed), background) {
+				t.Errorf("%s secondary is not between dimmed and text", name)
+			}
+			lipgloss.SetHasDarkBackground(dark)
+			lipgloss.SetColorProfile(1) // termenv.ANSI256
+			applyColorScheme(scheme)
+			if paint(secondaryTone(), "x") == paint(textStyle, "x") {
+				t.Errorf("%s secondary renders as text with 256 colors", name)
+			}
 		}
 	}
 }

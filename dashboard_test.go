@@ -1906,15 +1906,16 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 		t.Fatal("measuring columns drew a spinner")
 	}
 
-	// An idle row is dim, except the selected row and the agent you are in.
+	// An idle row recedes, except the selected row and the agent you are in.
 	previousProfile := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(0) // termenv.TrueColor, so styles emit escape codes
-	// The branch names the row: it is dim on an idle row, except on the
-	// selected row and the agent you are in.
+	// The branch names the row: it is in the secondary color on an idle row,
+	// which stays readable, and in the text color on the selected row and
+	// the agent you are in.
 	c := model.ledgerLayout(120, model.rows())
-	dimBranch, brightBranch := paint(mutedStyle, cell("feat/x", c.branch)), paint(textStyle, cell("feat/x", c.branch))
-	if dimBranch == brightBranch {
-		t.Fatal("muted and normal text render the same; the test cannot tell them apart")
+	dimBranch, brightBranch := paint(secondaryStyle, cell("feat/x", c.branch)), paint(textStyle, cell("feat/x", c.branch))
+	if dimBranch == brightBranch || dimBranch == paint(mutedStyle, cell("feat/x", c.branch)) {
+		t.Fatal("secondary text renders like normal or muted text; the test cannot tell them apart")
 	}
 	idleIndex := indexOf("%4")
 	model.index = 0
@@ -1931,6 +1932,36 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 		t.Fatalf("selected idle row is dim: %q", row)
 	}
 	model.index = 0
+	// An active row's title is in the text color, an idle row's is not, and
+	// neither is muted.
+	titleOf := func(row item, style lipgloss.Style) string { return paint(style, cell(row.title, c.title)) }
+	if row := model.ledgerRow(working, indexOf("%1"), true, true, 120, c)[0]; !strings.Contains(row, titleOf(working, textStyle)) {
+		t.Fatalf("working row title is not in the text color: %q", row)
+	}
+	if row := model.ledgerRow(idle, idleIndex, true, true, 120, c)[0]; !strings.Contains(row, titleOf(idle, secondaryStyle)) {
+		t.Fatalf("idle row title is not secondary: %q", row)
+	}
+	// A row that needs you has a bold branch, so it stands out without color.
+	// These rows are on main, which is quieter only on rows that do not need you.
+	boldBranch := func(row item) string {
+		return paint(textStyle.Bold(true), cell(headEllipsis(model.rowBranch(row), c.branch-1), c.branch))
+	}
+	for agent, want := range map[*item]bool{&asking: true, &unseen: true, &working: false} {
+		if row := model.ledgerRow(*agent, len(model.rows()), true, true, 120, c)[0]; strings.Contains(row, boldBranch(*agent)) != want {
+			t.Errorf("bold branch on %q row = %t: %q", agent.title, !want, row)
+		}
+	}
+	// The selected row's age is not muted: muted is too faint on the selection.
+	model.index = idleIndex
+	if row := model.ledgerRow(idle, idleIndex, true, true, 120, c)[0]; !strings.Contains(row, paint(textStyle, "  9d")) {
+		t.Fatalf("selected row age is muted: %q", row)
+	}
+	model.index = 0
+	// With 16 colors the secondary tier falls back to muted.
+	lipgloss.SetColorProfile(2) // termenv.ANSI
+	if secondaryTone().GetForeground() != mutedStyle.GetForeground() {
+		t.Fatal("secondary text is not muted with 16 colors")
+	}
 	lipgloss.SetColorProfile(previousProfile)
 
 	// The header, preview title, and status bar say each thing once.

@@ -99,6 +99,9 @@ type themePalette struct {
 	text, dimmed, border, activeBorder, header        lipgloss.AdaptiveColor
 	keycap, cursor, info, diff, success, warning      lipgloss.AdaptiveColor
 	danger, accent                                    lipgloss.AdaptiveColor
+	// secondary sits between text and dimmed: idle rows stay readable (4.5:1
+	// on a typical background) but behind active ones.
+	secondary lipgloss.AdaptiveColor
 }
 
 func adaptive(light, dark string) lipgloss.AdaptiveColor {
@@ -115,6 +118,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#C8C8D2", "#28303E"),
 		currentWorktree: adaptive("#4C4F69", "#F4F8FF"),
 		dimmed:          adaptive("#8C8FA1", "#6C7086"),
+		secondary:       adaptive("#6F7288", "#848AA2"),
 		text:            adaptive("#4C4F69", "#CDD6F4"),
 		border:          adaptive("#A0A0AF", "#3A4A5E"),
 		header:          adaptive("#3C4B5F", "#B4C8DC"),
@@ -130,6 +134,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#EEDED2", "#32221B"),
 		currentWorktree: adaptive("#3C281E", "#FFF5E6"),
 		dimmed:          adaptive("#9B8778", "#967C6C"),
+		secondary:       adaptive("#826E5F", "#9E8575"),
 		text:            adaptive("#463226", "#E7D6C6"),
 		border:          adaptive("#C3AFA0", "#684E3F"),
 		header:          adaptive("#AA641E", "#FFB05C"),
@@ -145,6 +150,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#D7E4F0", "#19293C"),
 		currentWorktree: adaptive("#142841", "#EDF7FF"),
 		dimmed:          adaptive("#788CA0", "#6F8195"),
+		secondary:       adaptive("#5D7187", "#788A9D"),
 		text:            adaptive("#1E324B", "#C6D8E8"),
 		border:          adaptive("#B4C3D2", "#405870"),
 		header:          adaptive("#286EBE", "#76BBFF"),
@@ -160,6 +166,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E8E8F0", "#1A1A22"),
 		currentWorktree: adaptive("#0F0F19", "#FAFAFF"),
 		dimmed:          adaptive("#8C8C9B", "#767684"),
+		secondary:       adaptive("#717180", "#868694"),
 		text:            adaptive("#1E1E2D", "#E2E2F0"),
 		border:          adaptive("#BEBECD", "#4E4E5E"),
 		header:          adaptive("#BE148C", "#FF40C4"),
@@ -175,6 +182,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E4E8EC", "#272E36"),
 		currentWorktree: adaptive("#282D37", "#ECECE4"),
 		dimmed:          adaptive("#8C919B", "#7E818A"),
+		secondary:       adaptive("#6E747D", "#868991"),
 		text:            adaptive("#373E46", "#CBCFD2"),
 		border:          adaptive("#BEC3CA", "#525A63"),
 		header:          adaptive("#465F78", "#8AA7BE"),
@@ -190,6 +198,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#DCEEE0", "#14251D"),
 		currentWorktree: adaptive("#14321E", "#CDFFBE"),
 		dimmed:          adaptive("#789176", "#6A8366"),
+		secondary:       adaptive("#5D785E", "#74916E"),
 		text:            adaptive("#1E3C26", "#AAE09E"),
 		border:          adaptive("#B4CDB9", "#385C43"),
 		header:          adaptive("#AA7819", "#FFC05C"),
@@ -205,6 +214,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E4DEF5", "#1B132E"),
 		currentWorktree: adaptive("#191232", "#F4F0FF"),
 		dimmed:          adaptive("#8C80A5", "#7F7199"),
+		secondary:       adaptive("#776C91", "#9184AA"),
 		text:            adaptive("#231C41", "#D9CFF0"),
 		border:          adaptive("#C3B9D7", "#574485"),
 		header:          adaptive("#009BAA", "#2EF3FF"),
@@ -220,6 +230,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E6E4DA", "#24281E"),
 		currentWorktree: adaptive("#23261C", "#EEE9D6"),
 		dimmed:          adaptive("#8A8C78", "#7E8068"),
+		secondary:       adaptive("#6F725F", "#8A8B74"),
 		text:            adaptive("#303426", "#D0CAB7"),
 		border:          adaptive("#C3C0B2", "#565943"),
 		header:          adaptive("#5F762D", "#ACC476"),
@@ -235,6 +246,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E8E2F0", "#2A253A"),
 		currentWorktree: adaptive("#282337", "#FAF5F8"),
 		dimmed:          adaptive("#948CA2", "#91899D"),
+		secondary:       adaptive("#776F85", "#91899D"),
 		text:            adaptive("#322A41", "#DFD6E2"),
 		border:          adaptive("#C8C0D7", "#5D5470"),
 		header:          adaptive("#3778B9", "#97D2FF"),
@@ -250,6 +262,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#EAECF0", "#20242A"),
 		currentWorktree: adaptive("#191C23", "#F2F4F7"),
 		dimmed:          adaptive("#8C949E", "#747C84"),
+		secondary:       adaptive("#69707A", "#818991"),
 		text:            adaptive("#282E37", "#CDD2D8"),
 		border:          adaptive("#C3C8D0", "#4A525A"),
 		header:          adaptive("#373E48", "#E2E6EB"),
@@ -265,6 +278,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E2E0F5", "#211F46"),
 		currentWorktree: adaptive("#191637", "#F8F4FF"),
 		dimmed:          adaptive("#8784AC", "#817EAA"),
+		secondary:       adaptive("#6E6B92", "#8682AE"),
 		text:            adaptive("#231E44", "#DBD6F1"),
 		border:          adaptive("#BEC3DC", "#4A568F"),
 		header:          adaptive("#0F87B4", "#45D3FF"),
@@ -280,6 +294,7 @@ var themePalettes = [...]themePalette{
 		selected:        adaptive("#E4E8EC", "#2D2D37"),
 		currentWorktree: adaptive("#242D35", "#FFFFFF"),
 		dimmed:          adaptive("#828C94", "#646464"),
+		secondary:       adaptive("#6B747C", "#878787"),
 		text:            adaptive("#242D35", "#C8C8C8"),
 		border:          adaptive("#BCC4C8", "#3C3C3C"),
 		header:          adaptive("#344664", "#B4BEC8"),
@@ -299,6 +314,7 @@ var themePalettes = [...]themePalette{
 		selected:        fixed("#D2D4DC"),
 		currentWorktree: fixed("#7287FD"),
 		dimmed:          fixed("#8C8FA1"),
+		secondary:       fixed("#696C82"),
 		text:            fixed("#4C4F69"),
 		border:          fixed("#9CA0B0"),
 		activeBorder:    fixed("#7287FD"),
@@ -318,6 +334,7 @@ var themePalettes = [...]themePalette{
 		selected:        fixed("#494E63"),
 		currentWorktree: fixed("#BABBF1"),
 		dimmed:          fixed("#838BA7"),
+		secondary:       fixed("#949CBB"),
 		text:            fixed("#C6D0F5"),
 		border:          fixed("#737994"),
 		activeBorder:    fixed("#BABBF1"),
@@ -337,6 +354,7 @@ var themePalettes = [...]themePalette{
 		selected:        fixed("#404459"),
 		currentWorktree: fixed("#B7BDF8"),
 		dimmed:          fixed("#8087A2"),
+		secondary:       fixed("#878FAA"),
 		text:            fixed("#CAD3F5"),
 		border:          fixed("#6E738D"),
 		activeBorder:    fixed("#B7BDF8"),
@@ -356,6 +374,7 @@ var themePalettes = [...]themePalette{
 		selected:        fixed("#3B3D4F"),
 		currentWorktree: fixed("#B4BEFE"),
 		dimmed:          fixed("#7F849C"),
+		secondary:       fixed("#8388A0"),
 		text:            fixed("#CDD6F4"),
 		border:          fixed("#6C7086"),
 		activeBorder:    fixed("#B4BEFE"),
@@ -406,6 +425,7 @@ func applyColorScheme(scheme colorScheme) {
 	textStyle = lipgloss.NewStyle().Foreground(textColor)
 	headerStyle = lipgloss.NewStyle().Foreground(headerColor).Bold(true)
 	mutedStyle = lipgloss.NewStyle().Foreground(dimmedColor)
+	secondaryStyle = lipgloss.NewStyle().Foreground(palette.secondary)
 	borderStyle = lipgloss.NewStyle().Foreground(borderColor)
 	activeBorderStyle = lipgloss.NewStyle().Foreground(activeBorder)
 	keycapStyle = lipgloss.NewStyle().Foreground(keycapColor)
@@ -419,6 +439,15 @@ func applyColorScheme(scheme colorScheme) {
 	addedStyle = successStyle
 	removedStyle = dangerStyle
 	diffHeadStyle = lipgloss.NewStyle().Foreground(diff).Bold(true)
+}
+
+// secondaryTone is the style of readable but receding text. With 16 colors the
+// nearest match is often the text color itself, so it falls back to muted.
+func secondaryTone() lipgloss.Style {
+	if lipgloss.ColorProfile() >= 2 { // termenv.ANSI or Ascii
+		return mutedStyle
+	}
+	return secondaryStyle
 }
 
 func paintDashboardBackground(value string) string {

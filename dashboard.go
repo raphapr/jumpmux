@@ -105,6 +105,7 @@ var (
 	dashboardBackgroundEnabled                         bool
 
 	textStyle, headerStyle, mutedStyle, borderStyle lipgloss.Style
+	secondaryStyle                                  lipgloss.Style
 	activeBorderStyle, keycapStyle, cursorStyle     lipgloss.Style
 	infoStyle, successStyle                         lipgloss.Style
 	warningStyle, dangerStyle, accentStyle          lipgloss.Style

@@ -595,7 +595,7 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 		}
 		line += paint(style, mark) + " " + paint(headerStyle, cell(row.title, max(c.project, ansi.StringWidth(row.title)+2)))
 		count := fmt.Sprintf("%s %d", dashboardIcon("▸", "+"), len(row.agents))
-		line += paint(mutedStyle, count+map[bool]string{true: " item  ", false: " items  "}[len(row.agents) == 1])
+		line += paint(secondaryTone(), count+map[bool]string{true: " item  ", false: " items  "}[len(row.agents) == 1])
 		for _, member := range row.agents {
 			if member.kind == "session" {
 				mark, style := agentGlyph(member, m.now)
@@ -609,13 +609,16 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 
 	agent := row.kind == "session"
 	idle := !selected && (!agent || (agentIdle(row) && !row.current))
-	text, title := textStyle, mutedStyle
+	// Three tiers: active rows read in the text color, idle rows in the
+	// secondary one, and muted is left for guides, age, and "no agent".
+	secondary := secondaryTone()
+	text, title, project := textStyle, textStyle, headerStyle
 	if idle {
-		text = mutedStyle
+		text, title, project = secondary, secondary, secondary
 	}
-	if selected {
-		text = text.Bold(true)
-	}
+	// Bold marks the cursor and the rows that need you, so both read without color.
+	needsYou := agent && (boardColumn(row) == 0 || (row.status == "working" && isStale(row, m.now)))
+	bold := selected || needsYou
 	mark, markStyle := worktreeGlyph(), mutedStyle
 	if agent {
 		mark, markStyle = agentGlyph(row, m.now)
@@ -623,7 +626,7 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 	line += paint(markStyle, mark) + " "
 	if c.project > 0 {
 		if first {
-			line += paint(map[bool]lipgloss.Style{true: mutedStyle, false: headerStyle}[idle], cell(fitCell(row.group, c.project), c.project))
+			line += paint(project, cell(fitCell(row.group, c.project), c.project))
 		} else {
 			// The guide is a shape, so it reads without color; it stays muted.
 			line += paint(mutedStyle, treeGuide(last)) + strings.Repeat(" ", c.project-2)
@@ -631,10 +634,10 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 	}
 	branch := m.rowBranch(row)
 	branchStyle := text
-	if (branch == "main" || branch == "master") && !selected {
-		branchStyle = mutedStyle
+	if (branch == "main" || branch == "master") && !selected && !needsYou {
+		branchStyle = secondary
 	}
-	line += paint(branchStyle, cell(headEllipsis(branch, c.branch-1), c.branch))
+	line += paint(branchStyle.Bold(bold), cell(headEllipsis(branch, c.branch-1), c.branch))
 	if c.title > 0 {
 		value, style := row.title, title
 		if !agent {
@@ -665,7 +668,14 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 		}
 	}
 	age := shortAge(row.updated, m.now)
-	ageStyle := mutedStyle
+	// Muted text is too faint on the selection background.
+	ageStyle, detailStyle := mutedStyle, mutedStyle
+	switch {
+	case selected:
+		ageStyle, detailStyle = textStyle, textStyle
+	case !idle:
+		detailStyle = secondary
+	}
 	if agent && row.status == "question" {
 		ageStyle = warningStyle
 	}
@@ -677,7 +687,7 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 		if !last && c.project > 0 {
 			rail = paint(mutedStyle, treeRail()) + strings.Repeat(" ", c.project-1)
 		}
-		detail := strings.Repeat(" ", ledgerGutter) + rail + paint(mutedStyle.Italic(true), fitCell(m.agentDetail(row), max(1, width-ledgerGutter-c.project)))
+		detail := strings.Repeat(" ", ledgerGutter) + rail + paint(detailStyle.Italic(true), fitCell(m.agentDetail(row), max(1, width-ledgerGutter-c.project)))
 		lines = append(lines, finish(detail))
 	}
 	return lines
