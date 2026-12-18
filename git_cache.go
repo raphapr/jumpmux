@@ -21,6 +21,74 @@ type cachedGitStatus struct {
 	IsRebasing       bool   `json:"is_rebasing,omitempty"`
 }
 
+// cachedWorktreeList is the last run's worktree list, shown before Git answers. It applies
+// only to its own scope: the same launch folder, or any folder when all repositories show.
+type cachedWorktreeList struct {
+	Cwd       string           `json:"cwd"`
+	AllRepos  bool             `json:"all_repos,omitempty"`
+	Worktrees []cachedWorktree `json:"worktrees"`
+}
+
+type cachedWorktree struct {
+	Path     string `json:"path"`
+	Repo     string `json:"repo"`
+	Branch   string `json:"branch,omitempty"`
+	Primary  bool   `json:"primary,omitempty"`
+	Locked   bool   `json:"locked,omitempty"`
+	Prunable bool   `json:"prunable,omitempty"`
+}
+
+func worktreeListCachePath() (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "jumpmux", "worktree_list_cache.json"), nil
+}
+
+func loadWorktreeListCache(cwd string, allRepos bool) []item {
+	path, err := worktreeListCachePath()
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var cached cachedWorktreeList
+	if json.Unmarshal(data, &cached) != nil || cached.AllRepos != allRepos || (!allRepos && cached.Cwd != cwd) {
+		return nil
+	}
+	items := make([]item, 0, len(cached.Worktrees))
+	for _, worktree := range cached.Worktrees {
+		items = append(items, item{
+			kind: "worktree", target: worktree.Path, cwd: worktree.Path, repo: worktree.Repo,
+			branch: worktree.Branch, title: worktree.Branch,
+			primary: worktree.Primary, locked: worktree.Locked, prunable: worktree.Prunable,
+		})
+	}
+	return items
+}
+
+func saveWorktreeListCache(cwd string, allRepos bool, worktrees []item) error {
+	cached := cachedWorktreeList{Cwd: cwd, AllRepos: allRepos, Worktrees: make([]cachedWorktree, 0, len(worktrees))}
+	for _, worktree := range worktrees {
+		cached.Worktrees = append(cached.Worktrees, cachedWorktree{
+			Path: worktree.cwd, Repo: worktree.repo, Branch: worktree.branch,
+			Primary: worktree.primary, Locked: worktree.locked, Prunable: worktree.prunable,
+		})
+	}
+	data, err := json.Marshal(cached)
+	if err != nil {
+		return err
+	}
+	path, err := worktreeListCachePath()
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, append(data, '\n'), 0o600)
+}
+
 func gitStatusCachePath() (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {

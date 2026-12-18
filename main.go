@@ -239,6 +239,10 @@ func main() {
 	}
 	_ = saveGitStatusCache(model.gitCache)
 	_ = savePRStatusCache(model.prCache)
+	// A run that never listed worktrees has nothing newer than the cache.
+	if model.worktreesLoaded && model.worktreeErr == nil {
+		_ = saveWorktreeListCache(model.cwd, model.worktreeScopeAll, model.worktrees)
+	}
 }
 
 func collectItemsFor(cwd string) ([]item, error) {

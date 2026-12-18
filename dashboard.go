@@ -183,7 +183,11 @@ type dashboardModel struct {
 	// worktreeScopeAll adds the repositories of agents and configured sessions
 	// to the Worktrees tab. It resets when jumpmux exits.
 	worktreeScopeAll bool
-	fetching         bool
+	// cachedRoots, the last run's repositories, stand in until agents and sessions load.
+	cachedRoots []string
+	// listedRoots are the repositories the last worktree listing asked for.
+	listedRoots []string
+	fetching    bool
 	// actionDir is the repository an open Add worktree or New agent prompt targets.
 	actionDir string
 	// mergedSkips is nil until the checks behind the merged-removal prompt finish.
@@ -617,6 +621,9 @@ func (m dashboardModel) worktreeRoots() []string {
 		return nil
 	}
 	var roots []string
+	if !m.agentsLoaded || !m.sessionsLoaded {
+		roots = slices.Clone(m.cachedRoots)
+	}
 	for _, agent := range m.allAgents {
 		roots = append(roots, agent.cwd)
 	}
@@ -629,8 +636,36 @@ func (m dashboardModel) worktreeRoots() []string {
 	return slices.DeleteFunc(slices.Compact(roots), func(root string) bool { return root == "" })
 }
 
-func (m dashboardModel) refreshWorktrees() tea.Cmd {
-	return refreshWorktreeList(m.cwd, m.worktreeRoots(), m.worktreeGeneration)
+func (m *dashboardModel) refreshWorktrees() tea.Cmd {
+	m.listedRoots = m.worktreeRoots()
+	return refreshWorktreeList(m.cwd, m.listedRoots, m.worktreeGeneration)
+}
+
+// relistWorktrees lists at once when the repositories in scope changed, not at the next tick.
+func (m *dashboardModel) relistWorktrees() tea.Cmd {
+	if !m.worktreeScopeAll || !m.active() || m.refreshPaused() || m.searchFirst() || slices.Equal(m.worktreeRoots(), m.listedRoots) {
+		return nil
+	}
+	m.worktreesInFlight = true
+	m.worktreeGeneration++
+	return m.refreshWorktrees()
+}
+
+// applyCachedDetails fills worktree rows with the cached Git and PR status.
+func (m *dashboardModel) applyCachedDetails() {
+	for _, stage := range []worktreeStage{worktreeGitStage, worktreePRStage} {
+		cache := m.gitCache
+		if stage == worktreePRStage {
+			cache = m.prCache
+		}
+		cached := make([]item, 0, len(m.worktrees))
+		for _, worktree := range m.worktrees {
+			if detail, ok := cache[worktree.cwd]; ok {
+				cached = append(cached, detail)
+			}
+		}
+		m.worktrees = mergeWorktreeData(m.worktrees, cached, stage)
+	}
 }
 
 func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
@@ -1068,6 +1103,15 @@ func newDashboardForLaunch(cwd, launchSessionID string) dashboardModel {
 	}
 	glyphMode = config.glyphs
 	model.applyView(loadSettings())
+	// The last run's worktrees show at once; the first listing replaces them.
+	model.worktrees = loadWorktreeListCache(cwd, model.worktreeScopeAll)
+	model.applyCachedDetails()
+	for _, worktree := range model.worktrees {
+		model.cachedRoots = append(model.cachedRoots, worktree.repo)
+	}
+	slices.Sort(model.cachedRoots)
+	model.cachedRoots = slices.Compact(model.cachedRoots)
+	model.listedRoots = model.worktreeRoots()
 	applyColorScheme(model.scheme)
 	model.launchSessionID = launchSessionID
 	model.extensionMissing = !piExtensionInstalled()
@@ -1716,6 +1760,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreSessionSelection, m.sessionSelectionAfterRemove = false, ""
 		}
 		m.sessions = msg.sessions
+		relist := m.relistWorktrees()
 		m.restoreSelection(target)
 		if selected, ok := m.selected(); hadBefore && target != "" && (!ok || selected.target != target) {
 			m.index = min(index, max(0, len(m.rows())-1))
@@ -1729,12 +1774,12 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if hasAfter && after.kind == "tmux-session" && !m.diff && !m.refreshPaused() {
 			if !hadBefore || before.target != after.target || before.kind != after.kind || m.preview.target != after.target || m.preview.kind != after.kind {
 				cmd := m.requestPreview(after)
-				return m, cmd
+				return m, tea.Batch(cmd, relist)
 			}
 		} else if !m.diff && !hasAfter {
 			m.preview, m.loading = previewData{}, false
 		}
-		return m, nil
+		return m, relist
 	case threadDataMsg:
 		if msg.generation != m.threadGeneration {
 			return m, nil
@@ -1776,6 +1821,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.agentsInFlight = false
 			return m, nil
 		}
+		firstLoad := !m.agentsLoaded
 		m.agentsInFlight, m.agentsLoaded, m.agentErr = false, true, msg.err
 		if msg.err == nil {
 			m.agentsRefreshed = m.now
@@ -1784,6 +1830,10 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		target := m.selectedTarget()
+		// An untouched cursor stays on the first row; it does not follow a cached worktree down.
+		if firstLoad && m.index == 0 {
+			target = ""
+		}
 		m.allAgents = msg.agents
 		m.applyAgentScope()
 		attachAgentsToWorktrees(m.worktrees, m.allAgents)
@@ -1797,7 +1847,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				delete(m.agentGit, path)
 			}
 		}
-		commands := []tea.Cmd{}
+		commands := []tea.Cmd{m.relistWorktrees()}
 		// Only the Tree tab shows Git details for agents outside the worktree list.
 		// Git and pull requests load apart, so a slow gh never holds back Git.
 		if m.tab == tabTree && m.active() && !m.refreshPaused() && len(m.allAgents) > 0 && !m.agentGitInFlight && time.Since(m.agentGitRefreshed) >= gitRefreshPeriod {
@@ -1847,20 +1897,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			target := m.selectedTarget()
 			m.worktrees = mergeWorktreeData(m.worktrees, msg.worktrees, msg.stage)
-			cached := make([]item, 0, len(m.worktrees))
-			for _, worktree := range m.worktrees {
-				if detail, ok := m.gitCache[worktree.cwd]; ok {
-					cached = append(cached, detail)
-				}
-			}
-			m.worktrees = mergeWorktreeData(m.worktrees, cached, worktreeGitStage)
-			cached = cached[:0]
-			for _, worktree := range m.worktrees {
-				if detail, ok := m.prCache[worktree.cwd]; ok {
-					cached = append(cached, detail)
-				}
-			}
-			m.worktrees = mergeWorktreeData(m.worktrees, cached, worktreePRStage)
+			m.applyCachedDetails()
 			// Tree rows depend on which worktree hosts each agent.
 			attachAgentsToWorktrees(m.worktrees, m.allAgents)
 			m.restoreSelection(target)
@@ -2378,6 +2415,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.clearActionError()
 		target := m.selectedTarget()
 		m.sessionSortRecent = !m.sessionSortRecent
+		m.persistView()
 		m.setNotice("Sessions: " + map[bool]string{true: "Recent", false: "Grouped"}[m.sessionSortRecent])
 		m.restoreSelection(target)
 		return m, nil
@@ -2415,7 +2453,6 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-		m.persistView()
 	// Ctrl+t works on every tab, even while searching; Sessions has no free letters.
 	if key == "ctrl+t" && !m.diff {
 		m.clearActionError()

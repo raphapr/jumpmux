@@ -171,6 +171,8 @@ The diff view (`d`) opens on uncommitted changes. Press `b` to compare the worki
 
 jumpmux loads `git_status_cache.json` before the first render, refreshes Git data in the background, and saves the cache on exit.
 
+The worktree list is kept the same way, in `worktree_list_cache.json`, so worktree rows show on the first frame and the first listing then replaces them. A worktree removed since the last run can show for a moment. The cached list is used only for the scope it was saved in: the same launch folder, or any folder when `v r` shows all repositories. In that scope, a new agent in another repository lists that repository's worktrees at once.
+
 Background refreshes run only while the dashboard is on screen: the terminal has focus and the dashboard's tmux window is the active window of an attached session. For terminal focus tracking inside tmux, set `set -g focus-events on`. The Tree tab refreshes the selected row and rows with agents every 5 seconds and every other row every 30 seconds. The Sessions and History tabs refresh no Git data.
 
 ## Pull requests

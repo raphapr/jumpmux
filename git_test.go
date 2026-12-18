@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGitDetailsMatchDashboard(t *testing.T) {
@@ -160,5 +162,96 @@ func TestGitDetailsWithoutDefaultBranchReportNoConflict(t *testing.T) {
 		if !detail.gitLoaded || detail.baseBranch != "" || detail.hasConflict {
 			t.Fatalf("no default branch = %#v", detail)
 		}
+	}
+}
+
+// The last run's worktree list shows on the first frame; the first listing replaces it.
+func TestWorktreeListCacheShowsOnFirstFrame(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	rows := []item{
+		{kind: "worktree", target: "/src/api", cwd: "/src/api", repo: "/src/api", branch: "main", primary: true},
+		{kind: "worktree", target: "/src/api-fix", cwd: "/src/api-fix", repo: "/src/api", branch: "fix", locked: true},
+		{kind: "worktree", target: "/src/web", cwd: "/src/web", repo: "/src/web", branch: "main", primary: true},
+	}
+	if err := saveWorktreeListCache("/src/api", true, rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveGitStatusCache(map[string]item{"/src/api-fix": {cwd: "/src/api-fix", branch: "fix", gitLoaded: true, added: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := worktreeListCachePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("cache mode: info=%v err=%v", info, err)
+	}
+
+	// The cache applies only to the scope it was listed for.
+	if got := loadWorktreeListCache("/src/api", false); got != nil {
+		t.Fatalf("all-repos cache loaded for one repository: %#v", got)
+	}
+	if got := loadWorktreeListCache("/src/other", true); len(got) != 3 || !got[1].locked || got[1].title != "fix" || got[0].kind != "worktree" {
+		t.Fatalf("all-repos cache from another folder = %#v", got)
+	}
+	if err := saveSettings(dashboardSettings{PreviewSize: defaultPreviewSize}); err != nil {
+		t.Fatal(err)
+	}
+	if model := newDashboardForLaunch("/src/api", ""); len(model.worktrees) != 0 || len(model.cachedRoots) != 0 {
+		t.Fatalf("one-repository launch showed the all-repos cache: %#v", model.worktrees)
+	}
+
+	if err := saveSettings(dashboardSettings{PreviewSize: defaultPreviewSize, AllRepos: true, ByActivity: true}); err != nil {
+		t.Fatal(err)
+	}
+	model := newDashboardForLaunch("/src/api", "")
+	if len(model.worktrees) != 3 || model.worktrees[1].added != 4 || !model.worktrees[1].gitLoaded || model.worktreesLoaded {
+		t.Fatalf("launch worktrees = %#v", model.worktrees)
+	}
+	// The first listing asks for the cached repositories, so it is complete.
+	roots := []string{"/src/api", "/src/web"}
+	if !slices.Equal(model.worktreeRoots(), roots) || !slices.Equal(model.listedRoots, roots) {
+		t.Fatalf("launch roots = %v, listed %v", model.worktreeRoots(), model.listedRoots)
+	}
+
+	// An untouched cursor stays on the first row, though the agent's project moves above it.
+	model.tab = tabTree
+	agent := item{kind: "session", target: "%1", cwd: "/src/web", title: "ship it", status: "question", updated: time.Now()}
+	updated, _ := model.Update(dashboardDataMsg(dashboardData{agents: []item{agent}}))
+	model = updated.(dashboardModel)
+	if model.index != 0 {
+		t.Fatalf("cursor after the first agents = %d", model.index)
+	}
+	// The cached repositories still stand in while sessions load: no relist.
+	if model.worktreeGeneration != 1 {
+		t.Fatalf("relisted before the scope changed: generation %d", model.worktreeGeneration)
+	}
+	// Once sessions load, the scope is the agents' repositories: it changed, so list at once.
+	updated, cmd := model.Update(sessionDataMsg{generation: model.sessionGeneration, sessions: []item{}})
+	model = updated.(dashboardModel)
+	if cmd == nil || model.worktreeGeneration != 2 || !model.worktreesInFlight || !slices.Equal(model.listedRoots, []string{"/src/web"}) {
+		t.Fatalf("scope change did not relist: generation %d, listed %v", model.worktreeGeneration, model.listedRoots)
+	}
+	// The same scope again does not relist.
+	updated, _ = model.Update(dashboardDataMsg(dashboardData{agents: []item{agent}}))
+	model = updated.(dashboardModel)
+	if model.worktreeGeneration != 2 {
+		t.Fatalf("unchanged scope relisted: generation %d", model.worktreeGeneration)
+	}
+
+	// The fresh listing replaces the cached rows: a removed worktree goes.
+	updated, _ = model.Update(worktreeDataMsg{stage: worktreeListStage, generation: model.worktreeGeneration, worktrees: rows[2:]})
+	model = updated.(dashboardModel)
+	if len(model.worktrees) != 1 || model.worktrees[0].target != "/src/web" || !model.worktreesLoaded {
+		t.Fatalf("worktrees after the fresh listing = %#v", model.worktrees)
+	}
+
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadWorktreeListCache("/src/api", true); got != nil {
+		t.Fatalf("malformed cache loaded: %#v", got)
 	}
 }
