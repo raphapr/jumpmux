@@ -617,8 +617,7 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 		text, title, project = secondary, secondary, secondary
 	}
 	// Bold marks the cursor and the rows that need you, so both read without color.
-	needsYou := agent && (boardColumn(row) == 0 || (row.status == "working" && isStale(row, m.now)))
-	bold := selected || needsYou
+	bold := selected || (agent && (boardColumn(row) == 0 || (row.status == "working" && isStale(row, m.now))))
 	mark, markStyle := worktreeGlyph(), mutedStyle
 	if agent {
 		mark, markStyle = agentGlyph(row, m.now)
@@ -632,12 +631,7 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 			line += paint(mutedStyle, treeGuide(last)) + strings.Repeat(" ", c.project-2)
 		}
 	}
-	branch := m.rowBranch(row)
-	branchStyle := text
-	if (branch == "main" || branch == "master") && !selected && !needsYou {
-		branchStyle = secondary
-	}
-	line += paint(branchStyle.Bold(bold), cell(headEllipsis(branch, c.branch-1), c.branch))
+	line += paint(text.Bold(bold), cell(headEllipsis(m.rowBranch(row), c.branch-1), c.branch))
 	if c.title > 0 {
 		value, style := row.title, title
 		if !agent {

@@ -1941,8 +1941,12 @@ func TestAgentRowsShowOnlyWhatSaysSomething(t *testing.T) {
 	if row := model.ledgerRow(idle, idleIndex, true, true, 120, c)[0]; !strings.Contains(row, titleOf(idle, secondaryStyle)) {
 		t.Fatalf("idle row title is not secondary: %q", row)
 	}
+	// An active row's branch is in the text color, also on main: the tone
+	// tells how active the row is, not how much the branch name says.
+	if row := model.ledgerRow(working, len(model.rows()), true, true, 120, c)[0]; !strings.Contains(row, paint(textStyle, cell(model.rowBranch(working), c.branch))) {
+		t.Fatalf("working row on main has a quiet branch: %q", row)
+	}
 	// A row that needs you has a bold branch, so it stands out without color.
-	// These rows are on main, which is quieter only on rows that do not need you.
 	boldBranch := func(row item) string {
 		return paint(textStyle.Bold(true), cell(headEllipsis(model.rowBranch(row), c.branch-1), c.branch))
 	}
