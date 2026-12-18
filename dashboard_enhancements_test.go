@@ -38,6 +38,8 @@ func TestLivePreviewFeedbackResumesFollowing(t *testing.T) {
 
 func TestSessionsUseSourceActivityLastAndRecentOrder(t *testing.T) {
 	defer func() { glyphMode = glyphsUnicode }()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	now := time.Now()
 	model := newDashboard("/repo")
 	glyphMode = glyphsASCII
@@ -63,6 +65,14 @@ func TestSessionsUseSourceActivityLastAndRecentOrder(t *testing.T) {
 	}
 	if selected, _ := model.selected(); selected.target != "current" {
 		t.Fatalf("recent sort changed selection to %#v", selected)
+	}
+	// The order is kept for the next launch, and so is the change back.
+	if !newDashboardForLaunch("/repo", "").sessionSortRecent {
+		t.Fatal("recent order was not kept")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+	if updated.(dashboardModel).sessionSortRecent || newDashboardForLaunch("/repo", "").sessionSortRecent {
+		t.Fatal("grouped order was not kept")
 	}
 }
 

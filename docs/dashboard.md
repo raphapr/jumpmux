@@ -78,7 +78,7 @@ On a row of a project with more than one row, the status bar offers `h fold`. `h
 
 `f` cycles the filter. The first three steps keep only agents, each wider than the last: needs you (a question or an unseen result), active (also working), and agents (every agent, in any state). To find worktrees to clean up, open `:` and pick `filter: worktrees with no agent`; it keeps only the worktrees no agent runs in, and the board, which shows agents, stays empty there; `b` returns to the list. `f` goes from it back to all. The pill names the filter, and `Esc` clears it. `b` (or `v b`) turns the list into a board of three columns, needs you, working, and idle, where `j` and `k` move in a column and `h` and `l` change column. A column taller than the screen scrolls with the cursor, and its header counts the cards above and below, as in `idle 12 ↓4`. The filter and `/` search narrow the board too. `v d` adds a second line to each agent: the start of its last reply and its context size. A `│` on that line carries the guide down to the project's next row. `v s` shows only the agents of the tmux session jumpmux runs in and saves it as `default_scope`.
 
-The board, the density, the filter, the repository scope (`v r`), and the folded projects are kept between runs, in `$XDG_STATE_HOME/jumpmux/settings.json` (by default `~/.local/state/jumpmux/settings.json`) with the preview size. The session scope (`v s`) and the pinned preview are kept in `config.toml`. A peek is not kept.
+The board, the density, the filter, the repository scope (`v r`), the folded projects, and the Sessions order (`Ctrl+g`) are kept between runs, in `$XDG_STATE_HOME/jumpmux/settings.json` (by default `~/.local/state/jumpmux/settings.json`) with the preview size. The session scope (`v s`) and the pinned preview are kept in `config.toml`. A peek is not kept.
 
 ### Preview
 
@@ -135,7 +135,7 @@ With `v r`, Tree also lists the worktrees of other repositories: those where an 
 
 Configure session locations and discovery commands in `$XDG_CONFIG_HOME/jumpmux/config.toml` or `~/.config/jumpmux/config.toml`. See [Configuration](configuration.md) for the schema and examples.
 
-Type to search. `Ctrl+j`/`Ctrl+k` (or `Ctrl+n`/`Ctrl+p`) move, `Enter` or `O` opens, `P` switches to the previous session, and `Ctrl+r` kills a live session after `Enter` confirms. `Ctrl+f` cycles All, Live, Inactive, Configured, and Discovered; the pill names the filter, which resets when jumpmux exits. `Ctrl+g` sorts by when each session was last attached until jumpmux exits.
+Type to search. `Ctrl+j`/`Ctrl+k` (or `Ctrl+n`/`Ctrl+p`) move, `Enter` or `O` opens, `P` switches to the previous session, and `Ctrl+r` kills a live session after `Enter` confirms. `Ctrl+f` cycles All, Live, Inactive, Configured, and Discovered; the pill names the filter, which resets when jumpmux exits. `Ctrl+g` switches between the grouped order and the order by when each session was last attached; the choice is kept between runs.
 
 Each row shows a source mark, the name, the path, the marks of its agents from 80 columns, and when it was last attached. Source marks: `●` live, `○` configured and inactive, `·` discovered, `↓` remote and not cloned yet; with Nerd icons `` `` `` ``; in plain mode `L`, `C`, `R`, and `+`.
 

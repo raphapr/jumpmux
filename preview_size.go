@@ -15,16 +15,17 @@ const (
 )
 
 // dashboardSettings is the view state jumpmux keeps between runs: the preview
-// size and the Tree tab's board, density, order, filter, repository scope, and
-// folded projects.
+// size, the Tree tab's board, density, order, filter, repository scope, and
+// folded projects, and whether Sessions sorts by last attached.
 type dashboardSettings struct {
-	PreviewSize int      `json:"preview_size"`
-	Board       bool     `json:"board,omitempty"`
-	Comfortable bool     `json:"comfortable,omitempty"`
-	ByActivity  bool     `json:"by_activity,omitempty"`
-	Filter      treeLens `json:"filter,omitempty"`
-	AllRepos    bool     `json:"all_repos,omitempty"`
-	Folded      []string `json:"folded,omitempty"`
+	PreviewSize    int      `json:"preview_size"`
+	Board          bool     `json:"board,omitempty"`
+	Comfortable    bool     `json:"comfortable,omitempty"`
+	ByActivity     bool     `json:"by_activity,omitempty"`
+	Filter         treeLens `json:"filter,omitempty"`
+	AllRepos       bool     `json:"all_repos,omitempty"`
+	Folded         []string `json:"folded,omitempty"`
+	SessionsRecent bool     `json:"sessions_recent,omitempty"`
 }
 
 func loadSettings() dashboardSettings {
@@ -71,7 +72,7 @@ func savePreviewSize(size int) error {
 func (m dashboardModel) saveView() error {
 	settings := loadSettings()
 	settings.Board, settings.Comfortable, settings.Filter, settings.AllRepos, settings.Folded = m.treeBoard, m.treeComfy, m.treeLens, m.worktreeScopeAll, nil
-	settings.ByActivity = m.treeByActivity
+	settings.ByActivity, settings.SessionsRecent = m.treeByActivity, m.sessionSortRecent
 	for target, closed := range m.treeClosed {
 		if closed {
 			settings.Folded = append(settings.Folded, target)
@@ -84,7 +85,7 @@ func (m dashboardModel) saveView() error {
 // applyView restores the Tree tab's view from the last run.
 func (m *dashboardModel) applyView(settings dashboardSettings) {
 	m.previewSize, m.treeBoard, m.treeComfy, m.treeLens = settings.PreviewSize, settings.Board, settings.Comfortable, settings.Filter
-	m.worktreeScopeAll, m.treeByActivity = settings.AllRepos, settings.ByActivity
+	m.worktreeScopeAll, m.treeByActivity, m.sessionSortRecent = settings.AllRepos, settings.ByActivity, settings.SessionsRecent
 	m.treeClosed = map[string]bool{}
 	for _, target := range settings.Folded {
 		m.treeClosed[target] = true

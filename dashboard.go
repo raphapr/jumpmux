@@ -2415,6 +2415,7 @@ func (m dashboardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+		m.persistView()
 	// Ctrl+t works on every tab, even while searching; Sessions has no free letters.
 	if key == "ctrl+t" && !m.diff {
 		m.clearActionError()
