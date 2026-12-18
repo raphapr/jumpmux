@@ -129,6 +129,15 @@ func treeRail() string {
 	return "│"
 }
 
+// sortArrow marks the Tree header's sorted column: up for names from A to Z,
+// down for the newest change first.
+func sortArrow(down bool) string {
+	if activeGlyphs() == glyphsASCII {
+		return map[bool]string{true: "v", false: "^"}[down]
+	}
+	return map[bool]string{true: "↓", false: "↑"}[down]
+}
+
 // stateWord names a state in the preview, so it reads without the glyph.
 func stateWord(agent item, now time.Time) string {
 	switch {

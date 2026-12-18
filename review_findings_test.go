@@ -750,6 +750,78 @@ func TestOldIndexRecordsAreReadAgain(t *testing.T) {
 	}
 }
 
+// v h adds a header naming the columns that fit, each over its own cells,
+// with an arrow on the sorted one;
+// clicks below it still land on the right row, and the next run keeps it.
+func TestTreeColumnHeader(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("JUMPMUX_PLAIN", "")
+	model := press(t, treeModel(), "v", "h")
+	if !model.treeHeader {
+		t.Fatal("v h did not turn the header on")
+	}
+	lines := treeLines(model, 140)
+	header, first := lines[0], lines[1]
+	for _, name := range []string{"PROJECT ", "BRANCH ", "TITLE ", "GIT ", "PR ", " AGE"} {
+		if !strings.Contains(header, name) {
+			t.Fatalf("header lacks %q: %q", name, header)
+		}
+	}
+	// Each name starts where its cell does on the rows: api, then main.
+	if cellOf(header, "PROJECT") != cellOf(first, "api") || cellOf(header, "BRANCH") != cellOf(first, "main") {
+		t.Fatalf("header misaligned:\n%s\n%s", header, first)
+	}
+	if ansi.StringWidth(header) != 140 {
+		t.Fatalf("header is %d cells, want 140", ansi.StringWidth(header))
+	}
+	// A narrow list drops git and pr from the header with their columns.
+	if narrow := treeLines(model, 80)[0]; strings.Contains(narrow, "GIT") || !strings.Contains(narrow, " PR ") {
+		t.Fatalf("80-column header = %q", narrow)
+	}
+	// The sorted column carries the arrow: project by name, age by activity,
+	// and the top line then leaves "by activity" to the header.
+	if !strings.Contains(header, "PROJECT ↑") || strings.Contains(header, "↓") {
+		t.Fatalf("by name header = %q", header)
+	}
+	// Labels are bold, so they stand apart from idle rows in any theme; the
+	// sorted one is also in the text color.
+	c := model.ledgerLayout(140, model.rows())
+	raw := model.ledgerHeader(140, c)
+	if !strings.Contains(raw, paint(mutedStyle.Bold(true), cell("BRANCH", c.branch))) || !strings.Contains(raw, paint(textStyle.Bold(true), cell("PROJECT ↑", c.project))) {
+		t.Fatalf("header labels are not bold: %q", raw)
+	}
+	if narrow := treeLines(model, 64)[0]; !strings.Contains(narrow, "PROJECT ↑ · TITLE") || ansi.StringWidth(narrow) != 64 {
+		t.Fatalf("64-column header = %q", narrow)
+	}
+	model.treeByActivity = true
+	if byActivity := treeLines(model, 140)[0]; !strings.HasSuffix(byActivity, "AGE↓ ") || strings.Contains(byActivity, "↑") || ansi.StringWidth(byActivity) != 140 {
+		t.Fatalf("by activity header = %q", byActivity)
+	}
+	if top := ansi.Strip(model.renderHeader(140)); strings.Contains(top, "by activity") {
+		t.Fatalf("top line repeats the order: %q", top)
+	}
+	t.Setenv("JUMPMUX_PLAIN", "1")
+	if ascii := treeLines(model, 140)[0]; !strings.HasSuffix(ascii, "AGEv ") {
+		t.Fatalf("ASCII header = %q", ascii)
+	}
+	t.Setenv("JUMPMUX_PLAIN", "")
+	model.treeByActivity = false
+	if index := model.treeRowAt(10, 0); index != -1 {
+		t.Fatalf("click on the header selected row %d", index)
+	}
+	if index := model.treeRowAt(10, 1); index != 0 {
+		t.Fatalf("click on the first row selected %d", index)
+	}
+	if !newDashboardForLaunch("/src/api", "").treeHeader {
+		t.Fatal("the header was not kept for the next run")
+	}
+	// The board names its columns, so it has no header row.
+	model.treeBoard = true
+	if model.treeHeaderShown() {
+		t.Fatal("the board shows the list header")
+	}
+}
+
 // v o orders projects and their rows by last change, newest first, with
 // agentless worktrees last; the header says so, and the next run keeps it.
 func TestTreeOrdersByActivity(t *testing.T) {

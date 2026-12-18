@@ -278,12 +278,18 @@ func (m dashboardModel) treeRowHeight(row item) int {
 	return 1
 }
 
+// treeHeaderShown reports the column header row above the Tree list, which
+// v h turns on; the board names its columns already.
+func (m dashboardModel) treeHeaderShown() bool {
+	return m.treeHeader && !m.treeBoard && len(m.rows()) > 0
+}
+
 // treeLines is how many lines the list takes.
 func (m dashboardModel) treeLines() int {
 	if m.treeBoard {
 		return m.contentHeight()
 	}
-	lines := 0
+	lines := btoi(m.treeHeaderShown())
 	for _, row := range m.rows() {
 		lines += m.treeRowHeight(row)
 	}
@@ -296,7 +302,7 @@ func (m dashboardModel) treeRowStart() int {
 		return 0
 	}
 	rows := m.rows()
-	visible := max(1, m.tableHeight())
+	visible := max(1, m.tableHeight()-btoi(m.treeHeaderShown()))
 	total := 0
 	for _, row := range rows {
 		total += m.treeRowHeight(row)
@@ -336,9 +342,17 @@ func (m dashboardModel) treeRowAt(x, line int) int {
 		}
 		return -1
 	}
+	// The header row is no row; the rows start below it.
+	height := max(1, m.tableHeight())
+	if m.treeHeaderShown() && height > 1 {
+		if line--; line < 0 {
+			return -1
+		}
+		height--
+	}
 	// As renderTree does: when rows remain below the screen, the last line
 	// shows "+N more" and stands for no row.
-	height, shown, next := max(1, m.tableHeight()), 0, m.treeRowStart()
+	shown, next := 0, m.treeRowStart()
 	for ; next < len(rows) && shown < height; next++ {
 		shown += m.treeRowHeight(rows[next])
 	}
@@ -475,6 +489,9 @@ func (m dashboardModel) renderTree(width, height int) []string {
 		lines = m.boardLines(width, rows, height)
 	} else {
 		c := m.ledgerLayout(width, rows)
+		if m.treeHeaderShown() && height > 1 {
+			lines = append(lines, m.ledgerHeader(width, c))
+		}
 		start := m.treeRowStart()
 		index := start
 		for ; index < len(rows) && len(lines) < height; index++ {
@@ -563,6 +580,36 @@ func (m dashboardModel) firstInGroup(key string) string {
 		}
 	}
 	return ""
+}
+
+// ledgerHeader names the Tree columns that fit, aligned with ledgerRow's
+// cells. Bold capitals set the labels apart from idle rows, which some themes
+// draw in nearly the dim color; the sorted column adds an arrow and the text color.
+func (m dashboardModel) ledgerHeader(width int, c ledgerLayout) string {
+	label, sorted := mutedStyle.Bold(true), textStyle.Bold(true)
+	project, age, projectStyle, ageStyle := "PROJECT "+sortArrow(false), "AGE", sorted, label
+	if m.treeByActivity {
+		project, age, projectStyle, ageStyle = "PROJECT", "AGE"+sortArrow(true), label, sorted
+	}
+	line := strings.Repeat(" ", ledgerGutter)
+	if c.project > 0 {
+		line += paint(projectStyle, cell(project, c.project))
+	}
+	line += paint(label, cell("BRANCH", c.branch))
+	switch {
+	case c.inlineProject:
+		line += paint(projectStyle, project+" ") + paint(label, cell("· TITLE", c.title-ansi.StringWidth(project)-1))
+	case c.title > 0:
+		line += paint(label, cell("TITLE", c.title))
+	}
+	if c.git > 0 {
+		line += paint(label, cell("GIT", c.git))
+	}
+	if c.pr > 0 {
+		line += paint(label, cell("PR", c.pr))
+	}
+	cells := width - ledgerAge - 1
+	return padANSI(ansi.Truncate(line, cells, ""), cells) + paint(ageStyle, fmt.Sprintf("%*s", ledgerAge, age)) + " "
 }
 
 // ledgerRow draws one Tree row. The gutter holds the "you are here" bar, the

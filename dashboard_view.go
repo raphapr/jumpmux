@@ -1264,7 +1264,8 @@ func (m dashboardModel) headerStatus() string {
 	if m.worktreeScopeAll {
 		parts = append(parts, paint(mutedStyle, "all repos"))
 	}
-	if m.treeByActivity && !m.treeBoard {
+	// The column header marks the order itself, at the sorted column.
+	if m.treeByActivity && !m.treeBoard && !m.treeHeaderShown() {
 		parts = append(parts, paint(mutedStyle, "by activity"))
 	}
 	question, unseen, working := agentCounts(m.agents)

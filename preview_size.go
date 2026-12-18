@@ -22,6 +22,7 @@ type dashboardSettings struct {
 	Board          bool     `json:"board,omitempty"`
 	Comfortable    bool     `json:"comfortable,omitempty"`
 	ByActivity     bool     `json:"by_activity,omitempty"`
+	Header         bool     `json:"header,omitempty"`
 	Filter         treeLens `json:"filter,omitempty"`
 	AllRepos       bool     `json:"all_repos,omitempty"`
 	Folded         []string `json:"folded,omitempty"`
@@ -72,7 +73,7 @@ func savePreviewSize(size int) error {
 func (m dashboardModel) saveView() error {
 	settings := loadSettings()
 	settings.Board, settings.Comfortable, settings.Filter, settings.AllRepos, settings.Folded = m.treeBoard, m.treeComfy, m.treeLens, m.worktreeScopeAll, nil
-	settings.ByActivity, settings.SessionsRecent = m.treeByActivity, m.sessionSortRecent
+	settings.ByActivity, settings.SessionsRecent, settings.Header = m.treeByActivity, m.sessionSortRecent, m.treeHeader
 	for target, closed := range m.treeClosed {
 		if closed {
 			settings.Folded = append(settings.Folded, target)
@@ -85,7 +86,7 @@ func (m dashboardModel) saveView() error {
 // applyView restores the Tree tab's view from the last run.
 func (m *dashboardModel) applyView(settings dashboardSettings) {
 	m.previewSize, m.treeBoard, m.treeComfy, m.treeLens = settings.PreviewSize, settings.Board, settings.Comfortable, settings.Filter
-	m.worktreeScopeAll, m.treeByActivity, m.sessionSortRecent = settings.AllRepos, settings.ByActivity, settings.SessionsRecent
+	m.worktreeScopeAll, m.treeByActivity, m.sessionSortRecent, m.treeHeader = settings.AllRepos, settings.ByActivity, settings.SessionsRecent, settings.Header
 	m.treeClosed = map[string]bool{}
 	for _, target := range settings.Folded {
 		m.treeClosed[target] = true
