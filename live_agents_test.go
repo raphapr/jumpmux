@@ -51,9 +51,14 @@ func TestPIExtensionSetup(t *testing.T) {
 	if !strings.Contains(string(data), `report("started", ctx)`) {
 		t.Fatal("Pi session start is incorrectly reported as completed work")
 	}
-	for _, expected := range []string{`pi.on("ui_prompt_start"`, `report("question", ctx)`, `pi.on("ui_prompt_end"`, `ctx.isIdle() ? "done" : "working"`} {
+	for _, expected := range []string{`pi.on("ui_prompt_start"`, `report("question", ctx)`, `pi.on("ui_prompt_end"`, `ctx.isIdle() ? idleStatus() : "working"`} {
 		if !strings.Contains(string(data), expected) {
 			t.Fatalf("Pi UI-prompt lifecycle is missing %q", expected)
+		}
+	}
+	for _, expected := range []string{`pi.events.on("subagent:background"`, `backgroundRuns > 0 ? "working" : "done"`, `report(idleStatus(), ctx)`} {
+		if !strings.Contains(string(data), expected) {
+			t.Fatalf("Pi background-subagent lifecycle is missing %q", expected)
 		}
 	}
 	for _, removed := range []string{`question_tools`, `tool_call`, `tool_result`} {
