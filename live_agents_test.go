@@ -56,7 +56,7 @@ func TestPIExtensionSetup(t *testing.T) {
 			t.Fatalf("Pi UI-prompt lifecycle is missing %q", expected)
 		}
 	}
-	for _, expected := range []string{`pi.events.on("subagent:background"`, `backgroundRuns > 0 ? "working" : "done"`, `report(idleStatus(), ctx)`, `pending.then(() => setTimeout(`, `pi.on("session_compact"`, `pi.on("session_compact_failed"`, `event.reason === "manual" && unsettled`} {
+	for _, expected := range []string{`pi.events.on("subagent:background"`, `backgroundRuns > 0 ? "working" : "done"`, `report(idleStatus(), ctx)`, `pending.then(() => setTimeout(`, `reports !== seen`, `pi.on("session_compact"`, `pi.on("session_compact_failed"`, `event.reason === "manual" && runEndedWhileBusy`} {
 		if !strings.Contains(string(data), expected) {
 			t.Fatalf("Pi background-subagent lifecycle is missing %q", expected)
 		}
