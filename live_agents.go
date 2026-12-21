@@ -262,6 +262,102 @@ func listLiveAgents() ([]item, error) {
 	return agents, nil
 }
 
+// subagent is a live Pi subagent: a child Pi process that the subagent
+// extension starts with --session-dir <agent dir>/subagent-runs/<run>/<n>-<agent>.
+// It runs in no tmux pane of its own, so tmux discovery never lists it.
+type subagent struct {
+	agent   string    // <agent> of the <n>-<agent> session folder
+	dir     string    // the session folder
+	cwd     string    // from the session file header
+	started time.Time // header timestamp
+}
+
+// listSubagents finds the live Pi subagents. A run's roster can still say
+// running after its child died, so only a live process counts. Any error
+// leaves a subagent out.
+func listSubagents() []subagent {
+	extension, err := piExtensionPath()
+	if err != nil {
+		return nil
+	}
+	root := filepath.Join(filepath.Dir(filepath.Dir(extension)), "subagent-runs")
+	if _, err := os.Stat(root); err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
+	defer cancel()
+	output, err := boundedCommand(ctx, "ps", "-ww", "-eo", "pid=,args=").Output()
+	if err != nil {
+		return nil
+	}
+	var subagents []subagent
+	for _, child := range parseSubagentProcesses(string(output), root) {
+		var ok bool
+		if child.cwd, child.started, ok = readSubagentHeader(child.dir); ok {
+			subagents = append(subagents, child)
+		}
+	}
+	return subagents
+}
+
+// parseSubagentProcesses keeps the `ps -o pid=,args=` lines of processes
+// started with --session-dir <root>/<run>/<n>-<agent>, one per session folder.
+func parseSubagentProcesses(output, root string) []subagent {
+	flag := " --session-dir " + root + "/"
+	seen := map[string]bool{}
+	var subagents []subagent
+	for _, line := range strings.Split(output, "\n") {
+		pidText, args, _ := strings.Cut(strings.TrimSpace(line), " ")
+		_, err := strconv.Atoi(pidText)
+		_, rest, found := strings.Cut(args, flag)
+		if err != nil || !found {
+			continue
+		}
+		folder, _, _ := strings.Cut(rest, " ")
+		run, task, _ := strings.Cut(folder, "/")
+		number, agent, _ := strings.Cut(task, "-")
+		if run == "" || strings.Contains(task, "/") || number == "" || strings.Trim(number, "0123456789") != "" || agent == "" {
+			continue
+		}
+		dir := filepath.Join(root, run, task)
+		if !seen[dir] {
+			seen[dir] = true
+			subagents = append(subagents, subagent{agent: agent, dir: dir})
+		}
+	}
+	return subagents
+}
+
+// readSubagentHeader reads the folder and start time from the first line of
+// the newest session file in dir. A retry adds a file, and names start with
+// the time, so the last name is the newest.
+func readSubagentHeader(dir string) (cwd string, started time.Time, ok bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	newest := ""
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".jsonl") && entry.Type().IsRegular() {
+			newest = entry.Name()
+		}
+	}
+	if newest == "" {
+		return "", time.Time{}, false
+	}
+	file, err := os.Open(filepath.Join(dir, newest))
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	defer func() { _ = file.Close() }()
+	line, _ := bufio.NewReader(io.LimitReader(file, 64<<10)).ReadBytes('\n')
+	var header threadEntry
+	if json.Unmarshal(line, &header) != nil || header.Type != "session" || header.Cwd == "" {
+		return "", time.Time{}, false
+	}
+	return header.Cwd, header.Timestamp, true
+}
+
 type promptTitleEntry struct {
 	size  int64
 	title string

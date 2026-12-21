@@ -88,6 +88,8 @@ type item struct {
 	untracked        int
 	// agents lists every live agent in a worktree; the fields above describe the representative.
 	agents []item
+	// subagents are the live Pi subagents working in a worktree.
+	subagents []subagent
 	// repo is a directory Git can list a worktree's repository from. Commands that
 	// need the repository run there, since a worktree's own directory may be gone.
 	repo string
@@ -710,12 +712,7 @@ func attachAgentsToWorktrees(items, agents []item) {
 	hasRepresentative := make([]bool, len(items))
 	grouped := make([][]item, len(items))
 	for _, agent := range agents {
-		match := -1
-		for index := range items {
-			if pathWithin(agent.cwd, items[index].cwd) && (match < 0 || len(items[index].cwd) > len(items[match].cwd)) {
-				match = index
-			}
-		}
+		match := deepestWorktree(items, agent.cwd)
 		if match >= 0 {
 			grouped[match] = append(grouped[match], agent)
 		}
@@ -750,6 +747,31 @@ func attachAgentsToWorktrees(items, agents []item) {
 		items[index].muxWindowID = agent.muxWindowID
 		items[index].muxWindowName = agent.muxWindowName
 		items[index].agentSessionID = agent.agentSessionID
+	}
+}
+
+// deepestWorktree is the index of the item whose folder holds path most
+// closely, or -1. /a/b holds /a/b/c but not /a/bc.
+func deepestWorktree(items []item, path string) int {
+	match := -1
+	for index := range items {
+		if pathWithin(path, items[index].cwd) && (match < 0 || len(items[index].cwd) > len(items[match].cwd)) {
+			match = index
+		}
+	}
+	return match
+}
+
+// attachSubagents gives each subagent to the worktree its folder is in, by
+// the rule agents follow.
+func attachSubagents(items []item, subagents []subagent) {
+	for index := range items {
+		items[index].subagents = nil
+	}
+	for _, child := range subagents {
+		if match := deepestWorktree(items, child.cwd); match >= 0 {
+			items[match].subagents = append(items[match].subagents, child)
+		}
 	}
 }
 

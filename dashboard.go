@@ -122,6 +122,7 @@ type dashboardModel struct {
 	tab, index                                                int
 	width, height                                             int
 	agents, allAgents                                         []item
+	subagents                                                 []subagent
 	agentSlots                                                map[string]int // agent target -> jump number, kept while the agent lives
 	worktrees, sessions                                       []item
 	agentGit, gitCache, prCache                               map[string]item
@@ -238,8 +239,9 @@ type dashboardModel struct {
 }
 
 type dashboardData struct {
-	agents []item
-	err    error
+	agents    []item
+	subagents []subagent
+	err       error
 }
 
 type dashboardDataMsg dashboardData
@@ -1183,7 +1185,10 @@ func nextPreviewTick(request uint64) tea.Cmd {
 func refreshAgents() tea.Cmd {
 	return func() tea.Msg {
 		agents, err := listLiveAgents()
-		return dashboardDataMsg(dashboardData{agents: agents, err: err})
+		if err != nil {
+			return dashboardDataMsg(dashboardData{err: err})
+		}
+		return dashboardDataMsg(dashboardData{agents: agents, subagents: listSubagents()})
 	}
 }
 
@@ -1365,6 +1370,16 @@ func worktreePreview(item item, request uint64) previewData {
 		}
 	} else {
 		lines = append(lines, mutedStyle.Render("Agent   ")+agentSummary(item, time.Now()))
+	}
+	if len(item.agents) == 0 && len(item.subagents) > 0 {
+		names := make([]string, len(item.subagents))
+		for index, child := range item.subagents {
+			names[index] = safeText(child.agent)
+			if !child.started.IsZero() {
+				names[index] += " · " + relativeAge(child.started)
+			}
+		}
+		lines = append(lines, mutedStyle.Render("Subagents  ")+textStyle.Render(strings.Join(names, ", ")))
 	}
 	lines = append(lines,
 		mutedStyle.Render("Mux     ")+muxView(item),
@@ -1836,9 +1851,10 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if firstLoad && m.index == 0 {
 			target = ""
 		}
-		m.allAgents = msg.agents
+		m.allAgents, m.subagents = msg.agents, msg.subagents
 		m.applyAgentScope()
 		attachAgentsToWorktrees(m.worktrees, m.allAgents)
+		attachSubagents(m.worktrees, m.subagents)
 		m.restoreSelection(target)
 		activePaths := make(map[string]bool, len(m.allAgents))
 		for _, agent := range m.allAgents {
@@ -1865,6 +1881,8 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.preview.target != selected.target || !m.preview.updated.Equal(selected.updated) {
 				commands = append(commands, m.requestPreview(selected))
 			}
+		} else if ok && selected.kind == "worktree" && !m.diff {
+			commands = append(commands, m.refreshWorktreePreview(selected, false))
 		} else if !m.diff && !ok {
 			m.preview, m.loading = previewData{}, false
 		}
@@ -1902,6 +1920,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.applyCachedDetails()
 			// Tree rows depend on which worktree hosts each agent.
 			attachAgentsToWorktrees(m.worktrees, m.allAgents)
+			attachSubagents(m.worktrees, m.subagents)
 			m.restoreSelection(target)
 			if !m.active() || m.refreshPaused() {
 				m.worktreesInFlight = false

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -671,5 +673,91 @@ func TestUnnamedAgentsAreTitledByTheirFirstPrompt(t *testing.T) {
 	write("fresh.jsonl", header)
 	if got := sessionPromptTitle(fresh); got != "late prompt" {
 		t.Fatalf("found title was not kept: %q", got)
+	}
+}
+
+func TestParseSubagentProcesses(t *testing.T) {
+	output := strings.Join([]string{
+		"  4242 /usr/bin/pi --mode json -p --session-dir /agent/subagent-runs/675c1611/1-reviewer --no-extensions --model m review this",
+		"4243 node /pi/cli.js --mode json -p --session-dir /agent/subagent-runs/675c1611/2-code-worker --no-extensions do it",
+		// A wrapper with the same arguments is the same subagent.
+		"4244 sh -c pi --mode json -p --session-dir /agent/subagent-runs/675c1611/1-reviewer",
+		"4245 pi --mode json -p --session-dir /other/subagent-runs/r/1-worker",
+		"4246 pi --mode json -p --session-dir /agent/subagent-runs-old/r/1-worker",
+		"4247 pi --no-session --subagent-watch /agent/subagent-runs/r/1-worker",
+		"4248 grep -c -- --session-dir .*subagent-runs/",
+		"4249 pi --mode json -p --session-dir /agent/subagent-runs/r",
+		"4250 pi --mode json -p --session-dir /agent/subagent-runs/r/x-worker",
+		"4251 pi --mode json -p --session-dir /agent/subagent-runs/r/1-worker/deeper",
+		"4252 pi --mode json -p --session-dir /agent/subagent-runs/r/1-",
+		"PID pi --mode json -p --session-dir /agent/subagent-runs/r/1-worker",
+		"",
+	}, "\n")
+	got := parseSubagentProcesses(output, "/agent/subagent-runs")
+	want := []subagent{
+		{agent: "reviewer", dir: "/agent/subagent-runs/675c1611/1-reviewer"},
+		{agent: "code-worker", dir: "/agent/subagent-runs/675c1611/2-code-worker"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("subagents = %+v, want %+v", got, want)
+	}
+}
+
+func TestReadSubagentHeaderReadsNewestSessionFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, ok := readSubagentHeader(dir); ok {
+		t.Fatal("a folder without a session file gave a header")
+	}
+	write("2026-12-21T16-00-00-000Z_old.jsonl", `{"type":"session","version":3,"id":"old","timestamp":"2026-12-21T16:00:00.000Z","cwd":"/old"}`+"\n")
+	write("2026-12-21T16-17-57-882Z_new.jsonl", `{"type":"session","version":3,"id":"new","timestamp":"2026-12-21T16:17:57.882Z","cwd":"/home/me/.pi__worktrees/lock-1"}`+"\n"+
+		`{"type":"message","message":{"role":"user","content":"task"}}`+"\n")
+	write("zzz.txt", "not a session")
+	cwd, started, ok := readSubagentHeader(dir)
+	if !ok || cwd != "/home/me/.pi__worktrees/lock-1" || !started.Equal(time.Date(2026, 12, 21, 16, 17, 57, 882e6, time.UTC)) {
+		t.Fatalf("header = %q %s %t", cwd, started, ok)
+	}
+	write("2026-12-21T16-30-00-000Z_partial.jsonl", `{"type":"session","cwd":"/half`)
+	if _, _, ok := readSubagentHeader(dir); ok {
+		t.Fatal("a header still being written was read")
+	}
+	if _, _, ok := readSubagentHeader(filepath.Join(dir, "missing")); ok {
+		t.Fatal("a missing folder gave a header")
+	}
+}
+
+func TestListSubagentsFindsOnlyLiveChildren(t *testing.T) {
+	agentDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	sessionDir := func(task, cwd string) string {
+		dir := filepath.Join(agentDir, "subagent-runs", "675c1611", task)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		line := `{"type":"session","version":3,"id":"x","timestamp":"2026-12-21T16:17:57.882Z","cwd":"` + cwd + `"}` + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "2026-12-21T16-17-57-882Z_x.jsonl"), []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	live := sessionDir("1-reviewer", "/src/api__worktrees/fix")
+	// A run whose child died keeps its folder; no process means no subagent.
+	sessionDir("2-worker", "/src/api")
+	ctx, cancel := context.WithCancel(context.Background())
+	child := boundedCommand(ctx, "sh", "-c", "sleep 30; :", "pi", "--mode", "json", "-p", "--session-dir", live)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = child.Wait()
+	})
+	got := listSubagents()
+	if len(got) != 1 || got[0].dir != live || got[0].agent != "reviewer" || got[0].cwd != "/src/api__worktrees/fix" || got[0].started.IsZero() {
+		t.Fatalf("live subagents = %+v", got)
 	}
 }

@@ -901,3 +901,91 @@ func TestModelWindowReadsPiModelsStore(t *testing.T) {
 		t.Errorf("ambiguous fallback window = %d, want 0", got)
 	}
 }
+
+func TestAttachSubagentsUsesDeepestWorktree(t *testing.T) {
+	items := []item{{kind: "worktree", cwd: "/src/api"}, {kind: "worktree", cwd: "/src/api/nested"}, {kind: "worktree", cwd: "/src/apix"}}
+	attachSubagents(items, []subagent{
+		{agent: "deep", cwd: "/src/api/nested/pkg"},
+		{agent: "sibling", cwd: "/src/apix"},
+		{agent: "root", cwd: "/src/api"},
+		{agent: "prefix", cwd: "/src/apixyz"},
+		{agent: "outside", cwd: "/elsewhere"},
+	})
+	got := make([]string, len(items))
+	for index, worktree := range items {
+		for _, child := range worktree.subagents {
+			got[index] += child.agent
+		}
+	}
+	if strings.Join(got, " ") != "root deep sibling" {
+		t.Fatalf("subagents by worktree = %q", got)
+	}
+	attachSubagents(items, nil)
+	if len(items[0].subagents)+len(items[1].subagents)+len(items[2].subagents) != 0 {
+		t.Fatal("ended subagents stayed on their worktrees")
+	}
+}
+
+func TestSubagentsAnnotateWorktreeRowsOnly(t *testing.T) {
+	model := treeModel()
+	started := time.Now().Add(-12 * time.Minute)
+	reviewer := subagent{agent: "reviewer", cwd: "/src/api/internal", started: started}
+	worker := subagent{agent: "worker", cwd: "/src/api", started: started}
+	// A subagent where an agent runs leaves the agent's row as it is.
+	scout := subagent{agent: "scout", cwd: "/src/api__worktrees/fix", started: started}
+	load := func(subagents ...subagent) []item {
+		updated, _ := model.Update(dashboardDataMsg(dashboardData{agents: model.allAgents, subagents: subagents}))
+		model = updated.(dashboardModel)
+		return model.rows()
+	}
+	line := func(rows []item, target string) string {
+		at := slices.IndexFunc(rows, func(row item) bool { return row.target == target })
+		return ansi.Strip(treeLine(model, rows[at], at, 120))
+	}
+
+	rows := load(reviewer, scout)
+	if row := line(rows, "/src/api"); !strings.Contains(row, "subagent reviewer") || strings.Contains(row, "no agent") {
+		t.Fatalf("worktree row with a subagent = %q", row)
+	}
+	if row := line(rows, "%1"); strings.Contains(row, "subagent") || !strings.Contains(row, "fix the cache") {
+		t.Fatalf("agent row changed: %q", row)
+	}
+	if rowTargets(rows) != "/src/api %1 %3 %2" {
+		t.Fatalf("subagents changed the rows: %q", rowTargets(rows))
+	}
+	preview := ansi.Strip(strings.Join(worktreePreview(rows[0], 1).lines, "\n"))
+	if !strings.Contains(preview, "Subagents  reviewer · 12m") {
+		t.Fatalf("worktree preview lacks its subagent:\n%s", preview)
+	}
+
+	// A worktree listed after the subagents load gets its subagent too.
+	load(subagent{agent: "planner", cwd: "/src/api__worktrees/new"})
+	listed := append(slices.Clone(model.worktrees), item{kind: "worktree", target: "/src/api__worktrees/new", cwd: "/src/api__worktrees/new", repo: "/src/api", branch: "new"})
+	updated, _ := model.Update(worktreeDataMsg{stage: worktreeListStage, generation: model.worktreeGeneration, worktrees: listed})
+	model = updated.(dashboardModel)
+	if row := line(model.rows(), "/src/api__worktrees/new"); !strings.Contains(row, "subagent planner") {
+		t.Fatalf("newly listed worktree row = %q", row)
+	}
+
+	rows = load(reviewer, worker)
+	if row := line(rows, "/src/api"); !strings.Contains(row, "2 subagents: reviewer, worker") {
+		t.Fatalf("worktree row with two subagents = %q", row)
+	}
+	model.treeClosed = map[string]bool{foldAPI: true}
+	if fold := ansi.Strip(strings.Join(model.treePreview(model.rows()[0], 80), "\n")); !strings.Contains(fold, "main · 2 subagents: reviewer, worker") {
+		t.Fatalf("folded project preview = %q", fold)
+	}
+	model.treeClosed = nil
+
+	// The no-agent filter, a cleanup view, leaves out a worktree in use.
+	model.treeLens = lensNoAgent
+	if got := rowTargets(model.rows()); got != "/src/api__worktrees/new" {
+		t.Fatalf("no-agent rows with a subagent = %q", got)
+	}
+	if got := rowTargets(load()); got != "/src/api /src/api__worktrees/new" {
+		t.Fatalf("no-agent rows after the subagent ended = %q", got)
+	}
+	if row := line(model.rows(), "/src/api"); !strings.Contains(row, "no agent") {
+		t.Fatalf("worktree row after the subagent ended = %q", row)
+	}
+}

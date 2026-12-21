@@ -57,13 +57,14 @@ func (lens treeLens) label() string {
 }
 
 // keepsRow reports whether the lens shows a Tree row: an agent it keeps, or
-// for lensNoAgent a worktree without one.
+// for lensNoAgent a worktree without one. A worktree a subagent works in is
+// in use, so lensNoAgent leaves it out.
 func (lens treeLens) keepsRow(row item, now time.Time) bool {
 	switch lens {
 	case lensAll:
 		return true
 	case lensNoAgent:
-		return row.kind == "worktree"
+		return row.kind == "worktree" && len(row.subagents) == 0
 	}
 	return row.kind == "session" && lens.keeps(row, now)
 }
@@ -526,7 +527,7 @@ func (m dashboardModel) treeEmptyMessage() string {
 			if m.treeBoard {
 				return "The board shows agents only. f changes the filter, Esc clears it, b shows the list."
 			}
-			return "Every worktree has an agent. f changes the filter, Esc clears it."
+			return "Every worktree has an agent or a subagent. f changes the filter, Esc clears it."
 		}
 		message := map[treeLens]string{lensNeeds: "No agent waits for you", lensActive: "No agent works or waits for you", lensAgents: "No agents"}[m.treeLens]
 		if m.scope == scopeSession {
@@ -668,6 +669,8 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 	mark, markStyle := worktreeGlyph(), mutedStyle
 	if agent {
 		mark, markStyle = agentGlyph(row, m.now)
+	} else if len(row.subagents) > 0 {
+		markStyle = infoStyle
 	}
 	line += paint(markStyle, mark) + " "
 	if c.project > 0 {
@@ -683,6 +686,9 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 		value, style := row.title, title
 		if !agent {
 			value, style = "no agent", mutedStyle.Italic(true)
+			if len(row.subagents) > 0 {
+				value, style = subagentsText(row.subagents), title
+			}
 		}
 		prefix := ""
 		switch {
@@ -732,6 +738,22 @@ func (m dashboardModel) ledgerRow(row item, index int, first, last bool, width i
 		lines = append(lines, finish(detail))
 	}
 	return lines
+}
+
+// subagentsText names the subagents working in a worktree, as in
+// "subagent reviewer" or "2 subagents: reviewer, worker".
+func subagentsText(subagents []subagent) string {
+	names := make([]string, len(subagents))
+	for index, child := range subagents {
+		names[index] = safeText(child.agent)
+	}
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return "subagent " + names[0]
+	}
+	return fmt.Sprintf("%d subagents: %s", len(names), strings.Join(names, ", "))
 }
 
 // agentDetail is the second line of a comfortable row: the start of the last
@@ -841,7 +863,7 @@ func (m dashboardModel) treePreview(row item, width int) []string {
 	lines := []string{paint(mutedStyle, fit(compactHome(safeText(row.cwd)))), ""}
 	for _, member := range row.agents {
 		if member.kind != "session" {
-			lines = append(lines, paint(mutedStyle, fit(worktreeGlyph()+" "+m.rowBranch(member)+" · no agent")))
+			lines = append(lines, paint(mutedStyle, fit(worktreeGlyph()+" "+m.rowBranch(member)+" · "+cmp.Or(subagentsText(member.subagents), "no agent"))))
 			continue
 		}
 		mark, style := agentGlyph(member, m.now)
