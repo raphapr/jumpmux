@@ -367,7 +367,7 @@ func removeWorktree(repo, path string, mode removeMode) error {
 			return errors.New("worktree is locked; run git worktree unlock first")
 		}
 	}
-	// Check panes first, so a blocked removal does not leave a needless stash.
+	// Check panes and subagents first, so a blocked removal does not leave a needless stash.
 	if err := validateWorktreeRemoval(path); err != nil {
 		return err
 	}
@@ -615,6 +615,21 @@ func worktreePanes(path string) ([]tmuxPane, error) {
 	return open, nil
 }
 
+// worktreeSubagents lists the live subagents working in path or below it.
+func worktreeSubagents(path string) ([]subagent, error) {
+	subagents, err := findSubagents()
+	if err != nil {
+		return nil, err
+	}
+	var working []subagent
+	for _, child := range subagents {
+		if pathWithin(child.cwd, path) {
+			working = append(working, child)
+		}
+	}
+	return working, nil
+}
+
 // paneLocations names panes by their tmux location, such as "dev:3.1 (editor)",
 // or by pane ID when tmux gives no window index.
 func paneLocations(panes []tmuxPane) []string {
@@ -641,14 +656,24 @@ func validateWorktreeRemoval(path string) error {
 	if err != nil {
 		return err
 	}
-	if len(panes) == 0 {
-		return nil
+	if len(panes) > 0 {
+		return fmt.Errorf("worktree is open in %s; close %s before removing the worktree", describePanes(panes), itOrThem(len(panes)))
 	}
-	pronoun := "it"
-	if len(panes) > 1 {
-		pronoun = "them"
+	subagents, err := worktreeSubagents(path)
+	if err != nil {
+		return fmt.Errorf("could not check for subagents: %w", err)
 	}
-	return fmt.Errorf("worktree is open in %s; close %s before removing the worktree", describePanes(panes), pronoun)
+	if len(subagents) > 0 {
+		return fmt.Errorf("worktree is used by %s; wait for %s to finish before removing the worktree", subagentsText(subagents), itOrThem(len(subagents)))
+	}
+	return nil
+}
+
+func itOrThem(count int) string {
+	if count > 1 {
+		return "them"
+	}
+	return "it"
 }
 
 func openPullRequest(repo string, number int) error {

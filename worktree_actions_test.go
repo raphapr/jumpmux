@@ -1071,6 +1071,113 @@ func TestDirtyRemovalConfirmation(t *testing.T) {
 	}
 }
 
+func TestWorktreeRemovalWaitsForSubagents(t *testing.T) {
+	writeFakeTmux(t, "exit 0\n")
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	// A sibling that shares the name's prefix is not inside the worktree.
+	startFakeSubagent(t, "1-scout", "/x/wt2")
+	if err := validateWorktreeRemoval("/x/wt"); err != nil {
+		t.Fatalf("a subagent in a sibling folder blocked removal: %v", err)
+	}
+
+	startFakeSubagent(t, "2-reviewer", "/x/wt/src")
+	if err := validateWorktreeRemoval("/x/wt"); err == nil || err.Error() != "worktree is used by subagent reviewer; wait for it to finish before removing the worktree" {
+		t.Fatalf("removal with a subagent inside = %v", err)
+	}
+	if got := mergedSkipReason("/x/wt"); got != "used by subagent reviewer" {
+		t.Fatalf("merged skip reason = %q", got)
+	}
+	// The confirmation finds the subagent before any key is pressed.
+	model := newDashboard("/x")
+	model.tab = tabTree
+	command := model.beginRemove(item{kind: "worktree", target: "/x/wt", cwd: "/x/wt", branch: "wt"})
+	msg, ok := command().(removeChangesMsg)
+	if !ok || len(msg.subagents) != 1 || msg.subagents[0].agent != "reviewer" {
+		t.Fatalf("confirmation check = %#v", msg)
+	}
+	updated, _ := model.Update(msg)
+	if _, ok := updated.(dashboardModel).removeMode("F"); ok {
+		t.Fatal("F was offered while a subagent worked in the worktree")
+	}
+
+	startFakeSubagent(t, "3-worker", "/x/wt")
+	if err := validateWorktreeRemoval("/x/wt"); err == nil || !strings.Contains(err.Error(), "used by 2 subagents: ") || !strings.Contains(err.Error(), "wait for them to finish") {
+		t.Fatalf("removal with two subagents inside = %v", err)
+	}
+
+	// An open pane keeps its own message when both apply.
+	writeFakeTmux(t, `printf '%%7\0374321\037/x/wt\037Pi\037$1\037dev\037@2\037feature\037pi\037\0372\0370\036\n'`+"\n")
+	if err := validateWorktreeRemoval("/x/wt"); err == nil || err.Error() != "worktree is open in tmux pane dev:2.0 (feature); close it before removing the worktree" {
+		t.Fatalf("removal with a pane and subagents = %v", err)
+	}
+}
+
+func TestWorktreeRemovalRefusesWhenSubagentsCannotBeListed(t *testing.T) {
+	bin := t.TempDir()
+	for name, script := range map[string]string{"tmux": "exit 0\n", "ps": "exit 1\n"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	// No subagent-runs folder means no subagent can run, so ps is not needed.
+	if err := validateWorktreeRemoval("/x/wt"); err != nil {
+		t.Fatalf("removal without subagent runs = %v", err)
+	}
+	writeSubagentSession(t, "1-reviewer", "/x/wt")
+	if err := validateWorktreeRemoval("/x/wt"); err == nil || !strings.HasPrefix(err.Error(), "could not check for subagents: ") {
+		t.Fatalf("removal with a failing ps = %v", err)
+	}
+	if got := mergedSkipReason("/x/wt"); got != "could not check for subagents" {
+		t.Fatalf("merged skip reason with a failing ps = %q", got)
+	}
+	if got := listSubagents(); got != nil {
+		t.Fatalf("display list with a failing ps = %+v", got)
+	}
+}
+
+func TestSubagentBlocksRemovalConfirmation(t *testing.T) {
+	model := newDashboard("/repo")
+	model.width, model.height, model.tab = 100, 20, tabTree
+	model.action, model.actionTarget = actionRemoveWorktree, item{kind: "worktree", target: "/feature", cwd: "/feature", branch: "feature"}
+	model.removeChanges = &worktreeChanges{changed: 1, ignored: 2, ignoredSample: ".env, dist/"}
+	model.removeSubagents = []subagent{{agent: "reviewer"}}
+	for _, key := range []string{"enter", "s", "F"} {
+		if _, ok := model.removeMode(key); ok {
+			t.Fatalf("%q was offered while a subagent worked in the worktree", key)
+		}
+	}
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyEnter}, {Type: tea.KeyRunes, Runes: []rune{'s'}}, {Type: tea.KeyRunes, Runes: []rune{'F'}}} {
+		if updated, command := model.Update(key); updated.(dashboardModel).action != actionRemoveWorktree || command != nil {
+			t.Fatalf("%q acted while a subagent worked in the worktree", key.String())
+		}
+	}
+	preview := promptText(model, false)
+	for _, want := range []string{"Used by subagent reviewer", "Wait for it to finish, then press r again."} {
+		if !strings.Contains(preview, want) {
+			t.Fatalf("subagent-blocked preview misses %q:\n%s", want, preview)
+		}
+	}
+	if strings.Contains(preview, "ignored") || strings.Contains(preview, "Discard") {
+		t.Fatalf("subagent-blocked preview offers removal details:\n%s", preview)
+	}
+	if footer := ansi.Strip(model.renderFooter(model.width)); !strings.Contains(footer, "esc cancel") || strings.Contains(footer, "stash") || strings.Contains(footer, "discard") || strings.Contains(footer, "↵") {
+		t.Fatalf("subagent-blocked footer = %q", footer)
+	}
+
+	model.removeSubagents = []subagent{{agent: "reviewer"}, {agent: "worker"}}
+	if preview := promptText(model, false); !strings.Contains(preview, "Used by 2 subagents: reviewer, worker") || !strings.Contains(preview, "Wait for them to finish, then press r again.") {
+		t.Fatalf("two-subagent preview = %q", preview)
+	}
+
+	// r checks again, starting from nothing known.
+	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if got := updated.(dashboardModel); command == nil || got.action != actionRemoveWorktree || got.removeSubagents != nil || got.removeChanges != nil {
+		t.Fatalf("r did not re-check: action=%d subagents=%v", got.action, got.removeSubagents)
+	}
+}
+
 func TestWorktreeRemoveFlagUsage(t *testing.T) {
 	for _, args := range [][]string{{"remove", "x", "--bogus"}, {"remove", "x", "--stash", "--force"}, {"rebase", "x", "--stash"}} {
 		if err := runWorktreeCommand(t.TempDir(), args); err == nil || !strings.Contains(err.Error(), "usage:") {

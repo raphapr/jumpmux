@@ -357,6 +357,11 @@ func (m dashboardModel) removeWorktreeLines(compact bool) []string {
 			body = append(body, textStyle.Render("  "+location))
 		}
 		body = append(body, promptDetail(next))
+	case len(m.removeSubagents) > 0:
+		body = []string{
+			promptStatus(dangerStyle, "󰅙", "X", "Used by "+subagentsText(m.removeSubagents)),
+			promptDetail("Wait for " + itOrThem(len(m.removeSubagents)) + " to finish, then press r again."),
+		}
 	case m.removeChangesErr != nil:
 		body = append([]string{promptStatus(dangerStyle, "󰅙", "X", "Could not check the worktree: "+safeText(m.removeChangesErr.Error())), branchStays}, options...)
 	case m.removeChanges.dirty():
@@ -364,7 +369,7 @@ func (m dashboardModel) removeWorktreeLines(compact bool) []string {
 	default:
 		body = []string{promptStatus(successStyle, "󰄬", "OK", "No uncommitted changes"), branchStays}
 	}
-	if m.removeChanges != nil && m.removeChangesErr == nil && len(m.removePanes) == 0 && m.removeChanges.ignored > 0 {
+	if m.removeChanges != nil && m.removeChangesErr == nil && len(m.removePanes) == 0 && len(m.removeSubagents) == 0 && m.removeChanges.ignored > 0 {
 		note := m.removeChanges.ignoredNote()
 		body = slices.Insert(body, 1, promptDetail(note))
 	}
@@ -1502,7 +1507,7 @@ func (m dashboardModel) renderFooter(width int) string {
 			switch {
 			case clean:
 				keys = keyHint("enter", verb) + "  "
-			case m.removeChanges != nil && len(m.removePanes) == 0:
+			case m.removeChanges != nil && len(m.removePanes) == 0 && len(m.removeSubagents) == 0:
 				keys = keyHint("s", "stash") + "  " + keyHint("F", "discard") + "  "
 			}
 		}

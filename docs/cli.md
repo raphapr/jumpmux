@@ -35,7 +35,7 @@ Worktree `remove`, `cleanup`, `rebase`, and `merge`, plus Session `remove`, ask 
 
 `jumpmux history open <id>` and `history fork <id>` take a Pi session ID or the start of one, as `history list` prints it. See [History](dashboard.md#history) for what resume and fork do.
 
-`jumpmux worktree remove <id>` refuses a worktree with changed or untracked files. Add `--stash` to save them in the Git stash first, or `--force` to discard them, as in `jumpmux worktree remove <id> --stash --yes`. Ignored files, such as `.env` or `node_modules/`, are deleted in every mode and never stashed; the confirmation names them first, and with `--yes` jumpmux prints them after removal.
+`jumpmux worktree remove <id>` refuses a worktree with changed or untracked files. Add `--stash` to save them in the Git stash first, or `--force` to discard them, as in `jumpmux worktree remove <id> --stash --yes`. Even with `--force`, it refuses a worktree open in a tmux pane or used by a live Pi subagent. Ignored files, such as `.env` or `node_modules/`, are deleted in every mode and never stashed; the confirmation names them first, and with `--yes` jumpmux prints them after removal.
 
 ## Reach waiting agents from tmux
 

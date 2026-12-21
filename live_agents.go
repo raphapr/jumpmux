@@ -272,23 +272,30 @@ type subagent struct {
 	started time.Time // header timestamp
 }
 
-// listSubagents finds the live Pi subagents. A run's roster can still say
-// running after its child died, so only a live process counts. Any error
-// leaves a subagent out.
+// listSubagents finds the live Pi subagents for display; an error shows none.
 func listSubagents() []subagent {
+	subagents, _ := findSubagents()
+	return subagents
+}
+
+// findSubagents finds the live Pi subagents. A run's roster can still say
+// running after its child died, so only a live process counts. A child whose
+// session header cannot be read is left out; a failed process listing is an
+// error, so removal checks can refuse instead of guessing.
+func findSubagents() ([]subagent, error) {
 	extension, err := piExtensionPath()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	root := filepath.Join(filepath.Dir(filepath.Dir(extension)), "subagent-runs")
-	if _, err := os.Stat(root); err != nil {
-		return nil
+	if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
 	defer cancel()
 	output, err := boundedCommand(ctx, "ps", "-ww", "-eo", "pid=,args=").Output()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list processes: %w", err)
 	}
 	var subagents []subagent
 	for _, child := range parseSubagentProcesses(string(output), root) {
@@ -297,7 +304,7 @@ func listSubagents() []subagent {
 			subagents = append(subagents, child)
 		}
 	}
-	return subagents
+	return subagents, nil
 }
 
 // parseSubagentProcesses keeps the `ps -o pid=,args=` lines of processes

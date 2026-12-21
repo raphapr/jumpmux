@@ -730,32 +730,44 @@ func TestReadSubagentHeaderReadsNewestSessionFile(t *testing.T) {
 	}
 }
 
-func TestListSubagentsFindsOnlyLiveChildren(t *testing.T) {
-	agentDir := t.TempDir()
-	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
-	sessionDir := func(task, cwd string) string {
-		dir := filepath.Join(agentDir, "subagent-runs", "675c1611", task)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		line := `{"type":"session","version":3,"id":"x","timestamp":"2026-12-21T16:17:57.882Z","cwd":"` + cwd + `"}` + "\n"
-		if err := os.WriteFile(filepath.Join(dir, "2026-12-21T16-17-57-882Z_x.jsonl"), []byte(line), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return dir
+// writeSubagentSession writes the session folder of subagent task, as in
+// "1-reviewer", whose header names cwd, under PI_CODING_AGENT_DIR.
+func writeSubagentSession(t *testing.T, task, cwd string) string {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("PI_CODING_AGENT_DIR"), "subagent-runs", "675c1611", task)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	live := sessionDir("1-reviewer", "/src/api__worktrees/fix")
-	// A run whose child died keeps its folder; no process means no subagent.
-	sessionDir("2-worker", "/src/api")
+	line := `{"type":"session","version":3,"id":"x","timestamp":"2026-12-21T16:17:57.882Z","cwd":"` + cwd + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-21T16-17-57-882Z_x.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// startFakeSubagent writes the session folder of subagent task working in cwd
+// and runs a process with a subagent's arguments until the test ends.
+func startFakeSubagent(t *testing.T, task, cwd string) string {
+	t.Helper()
+	dir := writeSubagentSession(t, task, cwd)
 	ctx, cancel := context.WithCancel(context.Background())
-	child := boundedCommand(ctx, "sh", "-c", "sleep 30; :", "pi", "--mode", "json", "-p", "--session-dir", live)
+	child := boundedCommand(ctx, "sh", "-c", "sleep 30; :", "pi", "--mode", "json", "-p", "--session-dir", dir)
 	if err := child.Start(); err != nil {
+		cancel()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		cancel()
 		_ = child.Wait()
 	})
+	return dir
+}
+
+func TestListSubagentsFindsOnlyLiveChildren(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	live := startFakeSubagent(t, "1-reviewer", "/src/api__worktrees/fix")
+	// A run whose child died keeps its folder; no process means no subagent.
+	writeSubagentSession(t, "2-worker", "/src/api")
 	got := listSubagents()
 	if len(got) != 1 || got[0].dir != live || got[0].agent != "reviewer" || got[0].cwd != "/src/api__worktrees/fix" || got[0].started.IsZero() {
 		t.Fatalf("live subagents = %+v", got)

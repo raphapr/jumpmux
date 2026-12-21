@@ -178,6 +178,7 @@ type dashboardModel struct {
 	removeChanges                                                         *worktreeChanges
 	removeChangesErr                                                      error
 	removePanes                                                           []tmuxPane
+	removeSubagents                                                       []subagent
 	removeChangesRequest                                                  uint64
 	sessionSelectionAfterRemove                                           string
 	restoreSessionSelection                                               bool
@@ -349,10 +350,11 @@ type branchRefsMsg struct {
 // removeChangesMsg carries the changes of a worktree waiting for removal;
 // request rejects lookups from an earlier confirmation.
 type removeChangesMsg struct {
-	request uint64
-	changes worktreeChanges
-	panes   []tmuxPane
-	err     error
+	request   uint64
+	changes   worktreeChanges
+	panes     []tmuxPane
+	subagents []subagent
+	err       error
 }
 
 // mergedChecksMsg carries, for each merged worktree waiting for removal, why it
@@ -917,7 +919,8 @@ func (m *dashboardModel) beginRemoveMerged() tea.Cmd {
 }
 
 // mergedSkipReason says why a merged worktree stays, or "" when it can go: a
-// bulk removal never stashes or discards changes, and never closes panes.
+// bulk removal never stashes or discards changes, and never closes panes or
+// stops subagents.
 func mergedSkipReason(path string) string {
 	panes, err := worktreePanes(path)
 	if err != nil {
@@ -925,6 +928,13 @@ func mergedSkipReason(path string) string {
 	}
 	if len(panes) > 0 {
 		return "open in " + describePanes(panes)
+	}
+	subagents, err := worktreeSubagents(path)
+	if err != nil {
+		return "could not check for subagents"
+	}
+	if len(subagents) > 0 {
+		return "used by " + subagentsText(subagents)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), worktreeActionTimeout)
 	defer cancel()
@@ -1038,10 +1048,10 @@ func (m *dashboardModel) beginRemove(selected item) tea.Cmd {
 		return nil
 	}
 	m.action, m.actionTarget, m.err = actionRemoveWorktree, selected, nil
-	// The list's dirty flag may be stale, so the confirmation reads Git and
-	// tmux again and offers keys only after it knows. removeWorktree repeats
-	// both checks, since panes and files can change while it waits.
-	m.removeChanges, m.removeChangesErr, m.removePanes = nil, nil, nil
+	// The list's dirty flag may be stale, so the confirmation reads Git, tmux,
+	// and subagents again and offers keys only after it knows. removeWorktree
+	// repeats the checks, since they can change while it waits.
+	m.removeChanges, m.removeChangesErr, m.removePanes, m.removeSubagents = nil, nil, nil, nil
 	m.removeChangesRequest++
 	request, path := m.removeChangesRequest, selected.cwd
 	return func() tea.Msg {
@@ -1049,19 +1059,23 @@ func (m *dashboardModel) beginRemove(selected item) tea.Cmd {
 		if err != nil {
 			return removeChangesMsg{request: request, err: err}
 		}
+		subagents, err := worktreeSubagents(path)
+		if err != nil {
+			return removeChangesMsg{request: request, err: fmt.Errorf("could not check for subagents: %w", err)}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeActionTimeout)
 		defer cancel()
 		changes, err := readWorktreeChanges(ctx, path)
-		return removeChangesMsg{request: request, changes: changes, panes: panes, err: err}
+		return removeChangesMsg{request: request, changes: changes, panes: panes, subagents: subagents, err: err}
 	}
 }
 
 // removeMode maps a confirmation key to a removal, if the key applies: Enter
 // for a clean worktree, s or F once changes are found or cannot be read, and
-// none while a tmux pane is open in the worktree.
+// none while a tmux pane is open in the worktree or a subagent works in it.
 func (m dashboardModel) removeMode(key string) (removeMode, bool) {
 	switch {
-	case m.removeChanges == nil || len(m.removePanes) > 0:
+	case m.removeChanges == nil || len(m.removePanes) > 0 || len(m.removeSubagents) > 0:
 		return 0, false
 	case m.removeChangesErr == nil && !m.removeChanges.dirty():
 		return removeClean, key == "enter"
@@ -2088,7 +2102,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case removeChangesMsg:
 		if msg.request == m.removeChangesRequest && m.action == actionRemoveWorktree {
-			m.removeChanges, m.removeChangesErr, m.removePanes = &msg.changes, msg.err, msg.panes
+			m.removeChanges, m.removeChangesErr, m.removePanes, m.removeSubagents = &msg.changes, msg.err, msg.panes, msg.subagents
 		}
 		return m, nil
 	case branchRefsMsg:
@@ -2900,7 +2914,7 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m.startClone()
 		}
-		// r re-checks changes and panes, as the pane-blocked prompt suggests.
+		// r re-checks changes, panes, and subagents, as the blocked prompt suggests.
 		if m.action == actionRemoveWorktree && key == "r" {
 			cmd := m.beginRemove(m.actionTarget)
 			return m, cmd
