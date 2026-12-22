@@ -39,7 +39,7 @@ jumpmux is a Go 1.24 Bubble Tea dashboard for Git worktrees, live Pi agents, tmu
 - Keep Sessions search-first behavior and the ASCII glyph set.
 - Do not communicate state through color or Nerd Font glyphs alone.
 - Add focused regression coverage for non-trivial branches, parsers, and actions.
-- If `extension/jumpmux-status.ts` changes, run `go install .` and `jumpmux setup`; active Pi sessions need `/reload`.
+- If `extension/jumpmux-status.ts` changes, run `node --test extension/jumpmux-status.test.mjs` (Node 22.18 or later), then `go install .` and `jumpmux setup`; active Pi sessions need `/reload`.
 
 ## Validation
 
