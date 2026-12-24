@@ -24,6 +24,7 @@ jumpmux is a Go 1.24 Bubble Tea dashboard for Git worktrees, live Pi agents, tmu
 - `tree.go`: the Tree tab: rows grouped by project, folds, the board, and the ledger rows.
 - `agent_actions.go`: messages to an agent, the copy menu, and diff review comments.
 - `threads.go`: index of Pi session files, the History tab data, and resume or fork.
+- `synced_threads.go`: Pi threads synced by atuin, and restoring one to a session file.
 - `clone.go`: GitHub repository names, clone paths, and cloning into the ghq layout.
 - `live_agents.go`: Pi lifecycle state and tmux status integration.
 - `worktree_actions.go`: confirmed worktree mutations and safety checks.

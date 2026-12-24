@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,6 +55,8 @@ type threadRecord struct {
 	// the lowercase title, which ranks a session first when it holds every word.
 	// project is the folder's project name, worked out once for every frame.
 	search, searchTitle, project string
+	// synced marks a thread atuin holds whose session file is not on this machine.
+	synced bool
 }
 
 var threadIndex struct {
@@ -64,20 +67,44 @@ var threadIndex struct {
 	dirty    bool
 }
 
-// piSessionsDir follows Pi: PI_CODING_AGENT_SESSION_DIR, else sessions under
-// the agent directory.
+// piSessionsDir follows Pi: PI_CODING_AGENT_SESSION_DIR, else sessionDir in
+// Pi's settings, else sessions under the agent directory.
 func piSessionsDir() (string, error) {
 	if dir := os.Getenv("PI_CODING_AGENT_SESSION_DIR"); filepath.IsAbs(dir) {
 		return dir, nil
 	}
-	if dir := os.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(dir) {
-		return filepath.Join(dir, "sessions"), nil
+	agentDir := os.Getenv("PI_CODING_AGENT_DIR")
+	if !filepath.IsAbs(agentDir) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		agentDir = filepath.Join(home, ".pi", "agent")
 	}
-	home, err := os.UserHomeDir()
+	var settings struct {
+		SessionDir string `json:"sessionDir"`
+	}
+	if data, err := os.ReadFile(filepath.Join(agentDir, "settings.json")); err == nil && json.Unmarshal(data, &settings) == nil {
+		if dir := expandSessionPath(settings.SessionDir); filepath.IsAbs(dir) {
+			return dir, nil
+		}
+	}
+	return filepath.Join(agentDir, "sessions"), nil
+}
+
+// threadFiles lists the session files whose name matches pattern. Pi keeps them
+// in a folder per project, or in the sessions folder itself when the user chose it.
+func threadFiles(pattern string) ([]string, error) {
+	dir, err := piSessionsDir()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return filepath.Join(home, ".pi", "agent", "sessions"), nil
+	nested, err := filepath.Glob(filepath.Join(dir, "*", pattern))
+	if err != nil {
+		return nil, err
+	}
+	flat, err := filepath.Glob(filepath.Join(dir, pattern))
+	return append(nested, flat...), err
 }
 
 func threadIndexPath() (string, error) {
@@ -112,15 +139,12 @@ func saveThreadIndexLocked() {
 	threadIndex.dirty = false
 }
 
-// listThreads returns every Pi session, newest first. A new or changed file is
-// read at its start at once; the full read runs in the background, so indexing
-// reports true until the names, replies, and counts are complete.
+// listThreads returns every Pi session, newest first, with the ones only atuin
+// has. A new or changed file is read at its start at once; the full read runs in
+// the background, so indexing reports true until the names, replies, and counts
+// are complete.
 func listThreads() (threads []item, indexing bool, err error) {
-	dir, err := piSessionsDir()
-	if err != nil {
-		return nil, false, err
-	}
-	files, err := filepath.Glob(filepath.Join(dir, "*", "*.jsonl"))
+	files, err := threadFiles("*.jsonl")
 	if err != nil {
 		return nil, false, err
 	}
@@ -163,10 +187,15 @@ func listThreads() (threads []item, indexing bool, err error) {
 		go indexThreads(stale)
 	}
 	indexing = threadIndex.indexing
+	// history.exclude hides sessions by folder or title, such as scheduled bot runs.
+	excluded := func(record threadRecord) bool {
+		return sessionExcluded(config.historyExclude, record.Cwd) || sessionExcluded(config.historyExclude, cmp.Or(record.Name, record.Prompt))
+	}
 	threads = make([]item, 0, len(threadIndex.records))
+	listed := make(map[string]bool, len(threadIndex.records))
 	for path, record := range threadIndex.records {
-		// history.exclude hides sessions by folder or title, such as scheduled bot runs.
-		if record.ID == "" || sessionExcluded(config.historyExclude, record.Cwd) || sessionExcluded(config.historyExclude, cmp.Or(record.Name, record.Prompt)) {
+		listed[record.ID] = true
+		if record.ID == "" || excluded(record) {
 			continue
 		}
 		threads = append(threads, threadItem(path, record))
@@ -175,6 +204,14 @@ func listThreads() (threads []item, indexing bool, err error) {
 		saveThreadIndexLocked()
 	}
 	threadIndex.Unlock()
+	synced, pending := listSyncedThreads()
+	indexing = indexing || pending
+	for _, thread := range synced {
+		if !listed[thread.agentSessionID] && !excluded(thread.thread) {
+			listed[thread.agentSessionID] = true
+			threads = append(threads, thread)
+		}
+	}
 	slices.SortFunc(threads, func(a, b item) int {
 		if order := b.updated.Compare(a.updated); order != 0 {
 			return order
@@ -431,6 +468,8 @@ func threadState(thread item) string {
 		return "ask"
 	case thread.pane != "":
 		return "live"
+	case thread.thread.synced:
+		return "sync"
 	case thread.thread.Parent != "":
 		return "fork"
 	}
@@ -438,8 +477,10 @@ func threadState(thread item) string {
 }
 
 // openThread jumps to the pane of a live thread. A closed one resumes in a new
-// window of its project's tmux session, or forks into a new session file.
+// window of its project's tmux session, or forks into a new session file. When
+// needsRestore says so, restoreSyncedThread comes first.
 func openThread(thread item, fork bool) error {
+	invalidateTmuxPaneCache()
 	agents, err := listLiveAgents()
 	if err != nil {
 		return err
@@ -456,7 +497,7 @@ func openThread(thread item, fork bool) error {
 		return errors.New("session file is gone; refresh to update")
 	}
 	if info, err := os.Stat(thread.cwd); err != nil || !info.IsDir() {
-		return fmt.Errorf("%s no longer exists; Pi resumes a session in its folder", compactHome(thread.cwd))
+		return fmt.Errorf("%s no longer exists; Pi resumes a session in its folder", safeText(compactHome(thread.cwd)))
 	}
 	config, err := loadConfig()
 	if err != nil {
@@ -529,6 +570,18 @@ func runThreadCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The full ID of a local session needs no answer from atuin.
+	if !slices.ContainsFunc(threads, func(thread item) bool {
+		return len(args) == 2 && thread.agentSessionID == args[1] && !thread.thread.synced
+	}) {
+		waitSyncedThreads()
+		if err := syncedThreadsError(); err != nil {
+			fmt.Fprintln(os.Stderr, "jumpmux: synced sessions are missing:", err)
+		}
+		if threads, _, err = listThreads(); err != nil {
+			return err
+		}
+	}
 	if agents, err := listLiveAgents(); err == nil {
 		attachLiveThreads(threads, agents)
 	}
@@ -555,14 +608,22 @@ func runThreadCommand(args []string) error {
 		}
 		entries := make([]entry, 0, len(threads))
 		for _, thread := range threads {
-			record := thread.thread
-			entries = append(entries, entry{ID: record.ID, Name: thread.title, Path: thread.cwd, File: thread.target, State: threadState(thread), Updated: thread.updated, Prompt: record.Prompt, Reply: record.Reply, Model: record.Model, Messages: record.Messages, Parent: record.Parent, Pane: thread.pane})
+			record, file := thread.thread, thread.target
+			if record.synced {
+				file = ""
+			}
+			entries = append(entries, entry{ID: record.ID, Name: thread.title, Path: thread.cwd, File: file, State: threadState(thread), Updated: thread.updated, Prompt: record.Prompt, Reply: record.Reply, Model: record.Model, Messages: record.Messages, Parent: record.Parent, Pane: thread.pane})
 		}
 		return json.NewEncoder(os.Stdout).Encode(entries)
 	case (args[0] == "open" || args[0] == "fork") && len(args) == 2:
 		thread, err := findThread(threads, args[1])
 		if err != nil {
 			return err
+		}
+		if needsRestore(thread, args[0] == "fork") {
+			if thread, err = restoreSyncedThread(context.Background(), thread); err != nil {
+				return err
+			}
 		}
 		return openThread(thread, args[0] == "fork")
 	}

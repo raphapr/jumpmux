@@ -24,6 +24,9 @@ func (m dashboardModel) refreshState() string {
 	if m.tab == tabThreads && m.threadsIndexing {
 		return "indexing"
 	}
+	if m.tab == tabThreads && m.syncedErr != nil {
+		return "atuin unavailable"
+	}
 	if m.remoteSearch() && m.remote.fetching {
 		return "fetching repos"
 	}
@@ -435,7 +438,7 @@ func threadPreviewLines(thread item, width int) []string {
 	}
 	lines := label("First", cmp.Or(safeText(record.Prompt), "(no prompt yet)"), 2)
 	reply := plainMarkdown(safeText(record.Reply))
-	if reply == "" && !record.Full {
+	if reply == "" && !record.Full && !record.synced {
 		reply = "(reading…)"
 	}
 	lines = append(lines, label("Last", cmp.Or(reply, "(no reply yet)"), 3)...)
@@ -450,9 +453,12 @@ func threadPreviewLines(thread item, width int) []string {
 	if record.Parent != "" {
 		facts = append(facts, "fork")
 	}
+	if record.synced {
+		facts = append(facts, "synced by atuin")
+	}
 	// The warning comes before the path, which may be cut: it is why Resume fails.
 	if info, err := os.Stat(thread.cwd); err != nil || !info.IsDir() {
-		facts = append(facts, "folder no longer exists")
+		facts = append(facts, map[bool]string{true: "folder not on this machine", false: "folder no longer exists"}[record.synced])
 	}
 	facts = append(facts, safeText(compactHome(thread.cwd)))
 	return append(lines, mutedStyle.Render(strings.Repeat(" ", 8)+ansi.Truncate(strings.Join(facts, " · "), max(1, width-8), "…")))
@@ -830,6 +836,8 @@ func (m dashboardModel) threadRow(thread item, index, width, projectWidth int) s
 	case thread.pane != "":
 		glyph, style := agentGlyph(thread, m.now)
 		mark = paint(style, glyph)
+	case thread.thread.synced:
+		mark = paint(mutedStyle, dashboardIcon("\uf0ed", "+"))
 	case thread.thread.Parent != "":
 		mark = paint(mutedStyle, map[bool]string{true: "F", false: "⑂"}[activeGlyphs() == glyphsASCII])
 	}
@@ -1464,13 +1472,17 @@ func (m dashboardModel) renderFooter(width int) string {
 	case actionAgentNaming:
 		return statusBar(width, statusPill("new agent", accentStyle), paint(infoStyle, "Naming branch…"), keyHint("esc", "cancel"))
 	case actionCloning:
+		noun, verb := "clone", "Cloning "
+		if m.actionTarget.kind == "thread" {
+			noun, verb = "restore", "Restoring "
+		}
 		if m.cloneStopping {
-			return statusBar(width, statusPill("clone", infoStyle), paint(infoStyle, "Stopping the clone…"), "")
+			return statusBar(width, statusPill(noun, infoStyle), paint(infoStyle, "Stopping the "+noun+"…"), "")
 		}
 		elapsed := m.now.Sub(m.cloneStarted).Truncate(time.Second)
 		clock := fmt.Sprintf(" %d:%02d", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
 		name := ansi.Truncate(safeText(m.actionTarget.title), max(1, width-40), "…")
-		return statusBar(width, statusPill("clone", infoStyle), paint(infoStyle, "Cloning "+name+"…"+clock), keyHint("esc", "cancel"))
+		return statusBar(width, statusPill(noun, infoStyle), paint(infoStyle, verb+name+"…"+clock), keyHint("esc", "cancel"))
 	case actionRemoveMerged:
 		keys, question := keyHint("esc", "cancel"), "Checking merged worktrees…"
 		if ready := len(m.mergedReady()); ready > 0 {

@@ -200,7 +200,7 @@ type dashboardModel struct {
 	threads                         []item
 	threadsLoaded, threadsInFlight  bool
 	threadsIndexing                 bool
-	threadsErr                      error
+	threadsErr, syncedErr           error
 	threadGeneration                uint64
 	threadFilter                    threadFilter
 	threadProject, threadSortRecent bool
@@ -228,7 +228,8 @@ type dashboardModel struct {
 	frameRows *[]item
 
 	// cloneCancel stops the clone in flight. cloneStopping waits for it to
-	// remove its partial directory; cloneQuit then quits.
+	// remove its partial directory; cloneQuit then quits. Restoring a synced
+	// thread is the same step for History, so it uses these too.
 	cloneCancel   context.CancelFunc
 	cloneRequest  uint64
 	cloneStarted  time.Time
@@ -369,13 +370,16 @@ type threadDataMsg struct {
 	threads    []item
 	indexing   bool
 	err        error
+	// syncedErr is apart from err, so an atuin failure never hides local sessions.
+	syncedErr error
 }
 
-// cloneDoneMsg ends a clone started from Sessions; request rejects a clone
-// that was cancelled or replaced.
+// cloneDoneMsg ends a clone started from Sessions, or a restore from History;
+// request rejects one that was cancelled or replaced.
 type cloneDoneMsg struct {
 	request uint64
 	session item
+	fork    bool
 	err     error
 }
 
@@ -725,6 +729,9 @@ func (m dashboardModel) executeAction(action menuAction) (tea.Model, tea.Cmd) {
 		}
 		if ok && selected.kind == "thread" {
 			fork := action == menuForkThread
+			if needsRestore(selected, fork) {
+				return m.startRestore(selected, fork)
+			}
 			m.action, m.err = actionRunning, nil
 			return m, tea.Exec(dashboardJumpCommand{selected: selected, fork: fork}, func(err error) tea.Msg {
 				return worktreeActionMsg{quit: true, err: err}
@@ -1236,7 +1243,7 @@ func refreshThreads(generation uint64) tea.Cmd {
 				attachLiveThreads(threads, agents)
 			}
 		}
-		return threadDataMsg{generation: generation, threads: threads, indexing: indexing, err: err}
+		return threadDataMsg{generation: generation, threads: threads, indexing: indexing, err: err, syncedErr: syncedThreadsError()}
 	}
 }
 
@@ -1819,7 +1826,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.refreshPaused() {
 			return m, nil
 		}
-		m.threadsLoaded, m.threadsErr, m.threadsIndexing = true, msg.err, msg.indexing
+		m.threadsLoaded, m.threadsErr, m.threadsIndexing, m.syncedErr = true, msg.err, msg.indexing, msg.syncedErr
 		if msg.err != nil {
 			return m, nil
 		}
@@ -2123,9 +2130,10 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.now = time.Now()
 		if m.cloneStopping {
 			m.action, m.cloneStopping = actionNone, false
-			m.setNotice("Clone cancelled")
+			name := map[bool]string{true: "Restore", false: "Clone"}[m.actionTarget.kind == "thread"]
+			m.setNotice(name + " cancelled")
 			if msg.err == nil {
-				m.setNotice("Clone finished before it could stop")
+				m.setNotice(name + " finished before it could stop")
 			}
 			cmd := m.resumeRefreshes()
 			return m, cmd
@@ -2136,7 +2144,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		m.action = actionRunning
-		return m, tea.Exec(dashboardJumpCommand{selected: msg.session}, func(err error) tea.Msg {
+		return m, tea.Exec(dashboardJumpCommand{selected: msg.session, fork: msg.fork}, func(err error) tea.Msg {
 			return worktreeActionMsg{quit: true, err: err}
 		})
 	case agentNameMsg:
@@ -2826,7 +2834,7 @@ func (m dashboardModel) handleActionKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case actionCloning:
-		// The clone ends with cloneDoneMsg once its partial directory is gone.
+		// A clone or restore ends with cloneDoneMsg once it has stopped.
 		if key == "esc" && !m.cloneStopping {
 			m.cloneCancel()
 			m.cloneStopping = true
@@ -3160,6 +3168,7 @@ func helpSections() []helpSection {
 			{"Enter", "Resume a past session, or jump to a live one"},
 			{"Ctrl+o", "Fork into a new session"},
 			{"Ctrl+f/a/g", "Filter / project scope / search order"},
+			{"icons", map[bool]string{true: "F", false: "⑂"}[activeGlyphs() == glyphsASCII] + " fork  " + dashboardIcon("\uf0ed", "+") + " synced by atuin"},
 		}},
 		{"Everywhere", tabCount, []helpRow{
 			{"j/k, ↓/↑", "Move down / up (Tree)"},
@@ -3382,15 +3391,33 @@ func sessionSearchTier(session item, query string) int {
 	return tier
 }
 
+// beginClone shows the progress of a clone or a restore, which cancel stops.
+func (m *dashboardModel) beginClone(cancel context.CancelFunc) uint64 {
+	m.cloneRequest++
+	m.action, m.cloneCancel, m.cloneStopping, m.err = actionCloning, cancel, false, nil
+	m.now = time.Now()
+	m.cloneStarted = m.now
+	return m.cloneRequest
+}
+
+// startRestore has atuin write the file of a synced thread, then opens it. The
+// dashboard keeps the terminal meanwhile, so Esc can stop it.
+func (m dashboardModel) startRestore(thread item, fork bool) (tea.Model, tea.Cmd) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.actionTarget = thread
+	request := m.beginClone(cancel)
+	return m, func() tea.Msg {
+		defer cancel()
+		restored, err := restoreSyncedThread(ctx, thread)
+		return cloneDoneMsg{request: request, session: restored, fork: fork, err: err}
+	}
+}
+
 // startClone clones the confirmed remote row, then opens its session.
 func (m dashboardModel) startClone() (tea.Model, tea.Cmd) {
 	target := m.actionTarget
 	ctx, cancel := context.WithTimeout(context.Background(), cloneTimeout)
-	m.cloneRequest++
-	request := m.cloneRequest
-	m.action, m.cloneCancel, m.cloneStopping, m.err = actionCloning, cancel, false, nil
-	m.now = time.Now()
-	m.cloneStarted = m.now
+	request := m.beginClone(cancel)
 	return m, func() tea.Msg {
 		defer cancel()
 		ref, err := repositoryFromClonePath(target.cwd)
@@ -3425,7 +3452,8 @@ func (m dashboardModel) selectedTarget() string {
 func (m *dashboardModel) restoreSelection(target string) {
 	rows := m.rows()
 	for index, item := range rows {
-		if item.target == target {
+		// A synced thread that was restored now has its file as target.
+		if item.target == target || syncedTarget(item.agentSessionID) == target {
 			m.index = index
 			return
 		}
