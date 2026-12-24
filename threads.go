@@ -480,18 +480,17 @@ func threadState(thread item) string {
 // window of its project's tmux session, or forks into a new session file. When
 // needsRestore says so, restoreSyncedThread comes first.
 func openThread(thread item, fork bool) error {
-	invalidateTmuxPaneCache()
-	agents, err := listLiveAgents()
-	if err != nil {
-		return err
-	}
-	// Read the live agents now: the row may be older than a pane that opened it.
-	if !fork {
-		for _, agent := range agents {
-			if agent.agentSessionID != "" && agent.agentSessionID == thread.agentSessionID {
-				return jumpTmuxPane(agent)
-			}
+	// Look now: the row may be older than a pane that opened it.
+	opened := func() (item, error) {
+		if fork {
+			return item{}, nil
 		}
+		return threadPane(thread.agentSessionID)
+	}
+	if pane, err := opened(); err != nil {
+		return err
+	} else if pane.pane != "" {
+		return jumpTmuxPane(pane)
 	}
 	if _, err := os.Stat(thread.target); err != nil {
 		return errors.New("session file is gone; refresh to update")
@@ -511,11 +510,63 @@ func openThread(thread item, fork bool) error {
 	if launch.sessionID, launch.session, err = projectSession(root); err != nil {
 		return err
 	}
+	// Another jumpmux may be opening the same session, so look again and start
+	// Pi in one step.
+	var pane item
+	err = withAgentLock("open", "", func() error {
+		if pane, err = opened(); err != nil || pane.pane != "" {
+			return err
+		}
+		return startThread(thread, fork, config.agentCommand[0], &launch)
+	})
+	if err != nil {
+		return err
+	}
+	if pane.pane != "" {
+		return jumpTmuxPane(pane)
+	}
+	return openAgentWindow(launch)
+}
+
+// threadPane finds the pane that has a session open: a live agent, or a pane
+// jumpmux opened for it whose Pi has not reported yet. It is empty when none has.
+func threadPane(id string) (item, error) {
+	if id == "" {
+		return item{}, nil
+	}
+	invalidateTmuxPaneCache()
+	agents, err := listLiveAgents()
+	if err != nil {
+		return item{}, err
+	}
+	reported := make(map[string]bool, len(agents))
+	for _, agent := range agents {
+		if agent.agentSessionID == id {
+			return agent, nil
+		}
+		reported[agent.pane] = true
+	}
+	output, err := tmuxOutput("list-panes", "-a", "-F", strings.Join([]string{"#{pane_id}", "#{window_id}", "#{session_id}", "#{@jumpmux_thread}"}, tmuxFieldSeparator))
+	if err != nil && !tmuxUnavailable(err) {
+		return item{}, err
+	}
+	for _, line := range strings.Split(output, "\n") {
+		parts := strings.SplitN(line, tmuxFieldSeparator, 4)
+		// A Pi that reported another session has moved on from this one.
+		if len(parts) == 4 && parts[3] == id && !reported[parts[0]] {
+			return item{pane: parts[0], muxWindowID: parts[1], muxSessionID: parts[2]}, nil
+		}
+	}
+	return item{}, nil
+}
+
+// startThread opens a window that runs Pi on the thread's file.
+func startThread(thread item, fork bool, agent string, launch *agentLaunch) error {
 	flag := "--session"
 	if fork {
 		flag = "--fork"
 	}
-	id, err := writeAgentLaunch(thread.cwd, []string{config.agentCommand[0], flag, thread.target}, "", "", launch.session)
+	id, err := writeAgentLaunch(thread.cwd, []string{agent, flag, thread.target}, "", "", launch.session)
 	if err != nil {
 		return err
 	}
@@ -532,7 +583,11 @@ func openThread(thread item, fork bool) error {
 	}
 	launch.windowID, launch.pane = parts[0], parts[1]
 	invalidateTmuxPaneCache()
-	return openAgentWindow(launch)
+	if !fork {
+		// agentPaneCommand removes the mark when Pi ends. Pi runs without it too.
+		_, _ = tmuxOutput("set-option", "-p", "-t", launch.pane, "@jumpmux_thread", thread.agentSessionID)
+	}
+	return nil
 }
 
 // threadShortID is the start of the session ID, enough for jumpmux history

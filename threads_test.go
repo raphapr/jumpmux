@@ -387,6 +387,62 @@ func TestThreadDataKeepsSelectionAndRejectsStaleResults(t *testing.T) {
 	}
 }
 
+// Pi reports itself live only after it has started, so an open must also see
+// the pane another open just made.
+func TestOpeningAThreadTwiceStartsPiOnce(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("TMUX", "/tmp/tmux-test,1,0")
+	project, mark := t.TempDir(), filepath.Join(t.TempDir(), "mark")
+	file := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(file, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := writeFakeTmux(t, `echo "$1" >>"$TMUX_LOG"
+case "$1 $*" in
+list-sessions*) printf '$3\037project\037%s\n' "$PROJECT" ;;
+new-window*) sleep 0.1; printf '@5\t%%9\n' ;;
+set-option*@jumpmux_thread*) shift 5; echo "$1" >"$MARK" ;;
+list-panes*@jumpmux_thread*) [ ! -e "$MARK" ] || printf '%%9\037@5\037$3\037%s\n' "$(cat "$MARK")" ;;
+display-message*) echo "$4" ;;
+show-options*) echo /bin/sh ;;
+esac
+`)
+	t.Setenv("TMUX_LOG", log)
+	t.Setenv("PROJECT", project)
+	t.Setenv("MARK", mark)
+	thread := testThread("abcd1234-0000", "fix the build", project, threadRecord{Prompt: "fix the build"})
+	thread.target = file
+	count := func(command string) int {
+		calls, _ := os.ReadFile(log)
+		return strings.Count(string(calls), command+"\n")
+	}
+
+	errs := make(chan error, 3)
+	for range 3 {
+		go func() { errs <- openThread(thread, false) }()
+	}
+	for range 3 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if windows, focused := count("new-window"), count("select-pane"); windows != 1 || focused != 3 {
+		t.Fatalf("three opens made %d windows and focused a pane %d times", windows, focused)
+	}
+	// A fork is a new session, so it always gets its own window.
+	if err := openThread(thread, true); err != nil || count("new-window") != 2 {
+		t.Fatalf("fork = %v, %d windows", err, count("new-window"))
+	}
+	// The pane drops its mark when Pi ends, so the session opens again.
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	if err := openThread(thread, false); err != nil || count("new-window") != 3 {
+		t.Fatalf("open after Pi ended = %v, %d windows", err, count("new-window"))
+	}
+}
+
 func TestOpenThreadResumesInTheProjectSession(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())

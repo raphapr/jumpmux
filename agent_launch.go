@@ -325,7 +325,8 @@ func startAgent(repo, branch, prompt string) (agentLaunch, error) {
 // agentPaneCommand runs the launch token through the user's interactive shell,
 // so its PATH and tool activations apply, then keeps that shell open after the
 // agent exits. Typing the token instead races shell startup: fish keeps early
-// typed text but drops an Enter that arrives before its first prompt.
+// typed text but drops an Enter that arrives before its first prompt. The mark
+// of the thread the pane was opened for goes when the agent does.
 func agentPaneCommand(id string) []string {
 	shell, err := tmuxOutput("show-options", "-gv", "default-shell")
 	if shell = strings.TrimSpace(shell); err != nil || !filepath.IsAbs(shell) {
@@ -334,7 +335,7 @@ func agentPaneCommand(id string) []string {
 	if !filepath.IsAbs(shell) {
 		shell = "/bin/sh"
 	}
-	return []string{"/bin/sh", "-c", `"$0" -i -c "$1"; exec "$0"`, shell, agentExecCommand(id)}
+	return []string{"/bin/sh", "-c", `"$0" -i -c "$1"; tmux set-option -pu -t "$TMUX_PANE" @jumpmux_thread 2>/dev/null; exec "$0"`, shell, agentExecCommand(id)}
 }
 
 func openAgentWindow(launch agentLaunch) error {

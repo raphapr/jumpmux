@@ -224,7 +224,7 @@ func TestStartAgentOpensWindowInProjectSession(t *testing.T) {
 		t.Fatalf("agent created a session instead of using the project session:\n%s", calls)
 	}
 	for _, want := range []string{
-		"new-window -d -P -F #{window_id}\t#{pane_id} -t $3: -n fix/cache-2 -c " + worktree + ` /bin/sh -c "$0" -i -c "$1"; exec "$0" /test/shell `,
+		"new-window -d -P -F #{window_id}\t#{pane_id} -t $3: -n fix/cache-2 -c " + worktree + ` /bin/sh -c "$0" -i -c "$1"; tmux set-option -pu -t "$TMUX_PANE" @jumpmux_thread 2>/dev/null; exec "$0" /test/shell `,
 		"set-option -w -t @6 @jumpmux_worktree " + worktree,
 	} {
 		if !strings.Contains(calls, want) {
